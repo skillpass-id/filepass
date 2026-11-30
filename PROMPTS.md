@@ -23,3 +23,12 @@ Ez a fájl dokumentálja a projektet létrehozó és továbbfejlesztő kérések
 - **Beépített pehelysúlyú UI (`src/ui.rs`):** `127.0.0.1:0` lokális HTTP szerver véletlen tokennel, valós idejű társgép-listával, fájlonkénti szinkron-mátrixszal és 1 kattintásos kuka-visszaállítással.
 - **Ütközésvédelem és `.filepassignore` (`src/state.rs`):** `last_synced_hashes` összevetése alapján automatikus ütközési másolat (`ütközés - GépNeve`) az adatvesztés elkerülésére.
 - **Windows + Git Bash támogatás:** Natív `install.ps1` PowerShell telepítő + Windows Git Bash detektálás az `install.sh`-ban + `windows-latest` build a GitHub Actions release workflow-ban.
+
+## 5. Alkalmazás-menedzsment, önfrissítés, visszaállás és névjegy (`v0.3.0`)
+> Egy dolgot felejtettem el, hogyan lehet ezt frissíteni, illetve hogyan lehet azt megcsinálni, hogy ha csinálunk frissítést, módosítást, akkor az alkalmazás ezt észrevegye, és egy gombnyomással lehessen a GitHubról letölteni és frissíteni. Ez könnyedén jól működjön és módosítható legyen, és a névjegybe lehessen látni, hogy épp az adott verzióban mi van, mi volt az előzőben, és esetleg vissza lehessen állni egy régebbi verzióra is, hogyha valaki akar. Tehát egy ilyen jó kis alkalmazás menedzsment keretrendszert adjunk hozzá, mert hogyha most éppen telepítem és minden, és akkor tök jó lenne, hogyha ez a funkció működne.
+
+- **Megvalósítás (`src/updater.rs`, `CHANGELOG.md`):**
+  - Háttérben futó GitHub Releases API figyelés (induláskor + 4 óránként + kézi gomb), dinamikus tálca menüjelzéssel és UI értesítősávval.
+  - SHA-256 `checksums.txt` ellenőrzés letöltés után, a jelenlegi bináris biztonsági mentése (`~/.config/filepass/versions/`), atomikus bináris csere és automatikus újraindítás.
+  - Névjegy és verziótörténet UI felület frissítési és visszaállítási gombokkal, valamint `filepass update` / `filepass versions` CLI parancsok.
+

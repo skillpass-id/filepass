@@ -1,4 +1,6 @@
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use anyhow::Result;
 use rand::RngCore;
@@ -6,14 +8,18 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
-use crate::config::dashboard_url_file_path;
+use crate::config::{dashboard_url_file_path, env_file_path};
 use crate::engine::{DashboardHandle, EngineCommand, EngineStatus};
 use crate::places::open_in_file_manager;
 use crate::state::{EntryState, TrashItem, list_trash_items, restore_from_trash};
+use crate::updater::{
+    CURRENT_VERSION, UpdateStatus, check_updates_status, current_target_triple, install_release_tag,
+};
 
 const DASHBOARD_HTML: &str = include_str!("dashboard.html");
 const FAVICON_SVG: &str = include_str!("../assets/favicon.svg");
 
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct UiServerInfo {
     pub url: String,
@@ -43,11 +49,23 @@ struct FileDto {
 }
 
 #[derive(Serialize)]
+struct AppMetaDto {
+    version: String,
+    target: String,
+    developer: String,
+    website: String,
+    exe_path: String,
+    config_path: String,
+}
+
+#[derive(Serialize)]
 struct DashboardDto {
     status: EngineStatus,
     key: String,
     device_name: String,
     sync_dir: String,
+    app_meta: AppMetaDto,
+    update: UpdateStatus,
     peers: Vec<PeerDto>,
     files: Vec<FileDto>,
     trash: Vec<TrashItem>,
@@ -57,6 +75,11 @@ struct DashboardDto {
 struct RestoreReq {
     stamp: String,
     rel_path: String,
+}
+
+#[derive(Deserialize)]
+struct InstallUpdateReq {
+    tag: String,
 }
 
 pub async fn start_ui_server(dashboard: Arc<DashboardHandle>) -> Result<UiServerInfo> {
@@ -188,6 +211,52 @@ async fn handle_http(
             let _ = dash.cmd_tx.try_send(EngineCommand::SyncNow);
             write_resp(&mut stream, "200 OK", "application/json", b"{\"ok\":true}").await?;
         }
+        ("POST", "/api/updates/check") => {
+            let upd = check_updates_status(&dash.cfg.update_repo).await;
+            *dash.updater.write().await = upd.clone();
+            let _ = dash.cmd_tx.try_send(EngineCommand::CheckUpdates);
+            let json = serde_json::to_vec(&upd)?;
+            write_resp(&mut stream, "200 OK", "application/json; charset=utf-8", &json).await?;
+        }
+        ("POST", "/api/updates/install") => {
+            let req: InstallUpdateReq = serde_json::from_slice(&body)?;
+            {
+                let mut upd = dash.updater.write().await;
+                upd.installing = true;
+                upd.last_error = None;
+            }
+            match install_release_tag(&dash.cfg.update_repo, &req.tag).await {
+                Ok(installed) => {
+                    let payload = serde_json::to_vec(&serde_json::json!({
+                        "ok": true,
+                        "installed": installed,
+                        "restarting": true
+                    }))?;
+                    write_resp(&mut stream, "200 OK", "application/json; charset=utf-8", &payload).await?;
+
+                    let flag = Arc::clone(&dash.restart_flag);
+                    let tx = dash.cmd_tx.clone();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(400)).await;
+                        flag.store(true, Ordering::SeqCst);
+                        let _ = tx.send(EngineCommand::Shutdown).await;
+                    });
+                }
+                Err(e) => {
+                    let msg = format!("{e:#}");
+                    {
+                        let mut upd = dash.updater.write().await;
+                        upd.installing = false;
+                        upd.last_error = Some(msg.clone());
+                    }
+                    let payload = serde_json::to_vec(&serde_json::json!({
+                        "ok": false,
+                        "error": msg
+                    }))?;
+                    write_resp(&mut stream, "500 Internal Server Error", "application/json; charset=utf-8", &payload).await?;
+                }
+            }
+        }
         _ => {
             write_resp(&mut stream, "404 Not Found", "text/plain", b"Not Found").await?;
         }
@@ -200,6 +269,7 @@ async fn build_dashboard_dto(dash: &DashboardHandle) -> DashboardDto {
     let status = dash.status.borrow().clone();
     let local = dash.local_state.read().await.clone();
     let snaps = dash.peer_snapshots.read().await.clone();
+    let update = dash.updater.read().await.clone();
 
     let peers: Vec<PeerDto> = snaps
         .values()
@@ -257,12 +327,27 @@ async fn build_dashboard_dto(dash: &DashboardHandle) -> DashboardDto {
     }
 
     let trash = list_trash_items(&dash.cfg.sync_dir).unwrap_or_default();
+    let exe_path = std::env::current_exe()
+        .map(|p| p.display().to_string())
+        .unwrap_or_default();
+    let config_path = env_file_path()
+        .map(|p| p.display().to_string())
+        .unwrap_or_default();
 
     DashboardDto {
         status,
         key: dash.cfg.key.clone(),
         device_name: dash.cfg.device_name.clone(),
         sync_dir: dash.cfg.sync_dir.display().to_string(),
+        app_meta: AppMetaDto {
+            version: format!("v{CURRENT_VERSION}"),
+            target: current_target_triple().to_string(),
+            developer: "SuperSkiller.com ZRt. · Kerek István".to_string(),
+            website: "https://skillpass.id".to_string(),
+            exe_path,
+            config_path,
+        },
+        update,
         peers,
         files,
         trash,
@@ -306,6 +391,7 @@ mod tests {
             device_name: "ui-test".into(),
             sync_interval_secs: 15,
             auth_mode: AuthMode::PreSharedKey { key },
+            update_repo: "skillpass-id/filepass".into(),
         };
         let (cmd_tx, _cmd_rx) = mpsc::channel(4);
         let (_st_tx, st_rx) = watch::channel(EngineStatus {
@@ -315,11 +401,11 @@ mod tests {
             last_sync: None,
             paused: false,
             state_label: "Online".into(),
+            available_update: None,
         });
         let dash = Arc::new(DashboardHandle::new(cfg, st_rx, cmd_tx));
         let info = start_ui_server(dash).await.unwrap();
 
-        // Unauthorized request -> 401
         let mut s1 = TcpStream::connect(("127.0.0.1", info.port)).await.unwrap();
         s1.write_all(b"GET /api/dashboard HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
             .await
@@ -328,7 +414,6 @@ mod tests {
         s1.read_to_end(&mut out1).await.unwrap();
         assert!(String::from_utf8_lossy(&out1).starts_with("HTTP/1.1 401"));
 
-        // Authorized request -> 200 JSON
         let mut s2 = TcpStream::connect(("127.0.0.1", info.port)).await.unwrap();
         let req = format!(
             "GET /api/dashboard?token={} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
@@ -340,6 +425,7 @@ mod tests {
         let resp2 = String::from_utf8_lossy(&out2);
         assert!(resp2.starts_with("HTTP/1.1 200"));
         assert!(resp2.contains("ui-test"));
+        assert!(resp2.contains("SuperSkiller.com ZRt."));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
@@ -22,6 +23,7 @@ use crate::state::{
     EntryState, IgnoreRules, SyncState, compute_sync_plan, move_to_trash, now_unix_ms,
     reconcile_local_dir, save_conflict_copy, should_ignore,
 };
+use crate::updater::{UpdateStatus, check_updates_status};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct EngineStatus {
@@ -31,6 +33,7 @@ pub struct EngineStatus {
     pub last_sync: Option<String>,
     pub paused: bool,
     pub state_label: String,
+    pub available_update: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -47,6 +50,7 @@ pub struct PeerSnapshot {
 pub enum EngineCommand {
     SyncNow,
     TogglePause,
+    CheckUpdates,
     Shutdown,
 }
 
@@ -55,6 +59,8 @@ pub struct DashboardHandle {
     pub status: watch::Receiver<EngineStatus>,
     pub local_state: RwLock<SyncState>,
     pub peer_snapshots: RwLock<BTreeMap<String, PeerSnapshot>>,
+    pub updater: RwLock<UpdateStatus>,
+    pub restart_flag: Arc<AtomicBool>,
     pub cmd_tx: mpsc::Sender<EngineCommand>,
 }
 
@@ -72,11 +78,14 @@ impl DashboardHandle {
             .ok()
             .map(|p| load_peer_snapshots(&p))
             .unwrap_or_default();
+        let update_init = UpdateStatus::initial(&cfg.update_repo);
         Self {
             cfg,
             status,
             local_state: RwLock::new(local_state),
             peer_snapshots: RwLock::new(peer_snapshots),
+            updater: RwLock::new(update_init),
+            restart_flag: Arc::new(AtomicBool::new(false)),
             cmd_tx,
         }
     }
@@ -303,6 +312,7 @@ pub async fn run_engine(
         last_sync: None,
         paused: false,
         state_label: "Csatlakozás a hálózathoz…".to_string(),
+        available_update: None,
     });
 
     endpoint.online().await;
@@ -314,6 +324,7 @@ pub async fn run_engine(
         last_sync: None,
         paused: false,
         state_label: "Online — várakozás társgépre".to_string(),
+        available_update: None,
     });
 
     // Spawn incoming QUIC connection handler.
@@ -380,7 +391,17 @@ pub async fn run_engine(
         .with_context(|| format!("Failed to watch {}", cfg.sync_dir.display()))?;
 
     let mut interval = tokio::time::interval(Duration::from_secs(cfg.sync_interval_secs));
+    let mut update_interval = tokio::time::interval(Duration::from_secs(4 * 3600));
     let mut paused = false;
+
+    // Trigger initial background update check 8 seconds after startup.
+    if let Some(dash) = ctx.dashboard.clone() {
+        let upd_tx = dash.cmd_tx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(8)).await;
+            let _ = upd_tx.send(EngineCommand::CheckUpdates).await;
+        });
+    }
 
     loop {
         tokio::select! {
@@ -405,6 +426,9 @@ pub async fn run_engine(
                             run_sync_round(&endpoint, &ctx, &status_tx).await;
                         }
                     }
+                    Some(EngineCommand::CheckUpdates) => {
+                        spawn_update_check(ctx.cfg.update_repo.clone(), ctx.dashboard.clone(), status_tx.clone());
+                    }
                     Some(EngineCommand::Shutdown) | None => {
                         break;
                     }
@@ -422,6 +446,9 @@ pub async fn run_engine(
                     run_sync_round(&endpoint, &ctx, &status_tx).await;
                 }
             }
+            _ = update_interval.tick() => {
+                spawn_update_check(ctx.cfg.update_repo.clone(), ctx.dashboard.clone(), status_tx.clone());
+            }
         }
     }
 
@@ -429,6 +456,27 @@ pub async fn run_engine(
     accept_handle.abort();
     endpoint.close().await;
     Ok(())
+}
+
+fn spawn_update_check(
+    repo: String,
+    dashboard: Option<Arc<DashboardHandle>>,
+    status_tx: watch::Sender<EngineStatus>,
+) {
+    tokio::spawn(async move {
+        let upd = check_updates_status(&repo).await;
+        let available = if upd.update_available {
+            upd.latest_version.clone()
+        } else {
+            None
+        };
+        if let Some(dash) = dashboard {
+            *dash.updater.write().await = upd;
+        }
+        status_tx.send_modify(|st| {
+            st.available_update = available;
+        });
+    });
 }
 
 async fn run_sync_round(
@@ -813,6 +861,7 @@ mod tests {
             auth_mode: AuthMode::PreSharedKey {
                 key: key.to_string(),
             },
+            update_repo: "skillpass-id/filepass".to_string(),
         };
         std::fs::create_dir_all(&cfg.sync_dir).unwrap();
         let state_path = dir.join("state.json");

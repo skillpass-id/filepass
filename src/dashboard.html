@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>FilePass — Állapot és Társgépek</title>
+  <title>FilePass — Állapot, Társgépek és Verziók</title>
   <style>
     :root {
       --bg: #0f172a;
@@ -25,6 +25,18 @@
       line-height: 1.5;
     }
     .container { max-width: 1080px; margin: 0 auto; }
+    .banner {
+      display: none;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      background: rgba(14, 165, 233, 0.16);
+      border: 1px solid #0284c7;
+      border-radius: 12px;
+      padding: 12px 18px;
+      margin-bottom: 18px;
+    }
+    .banner.visible { display: flex; flex-wrap: wrap; }
     header {
       display: flex;
       flex-wrap: wrap;
@@ -53,30 +65,33 @@
       font-weight: 500;
     }
     button:hover { background: #475569; }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
     button.primary { background: #0284c7; border-color: #0369a1; }
     button.primary:hover { background: #0369a1; }
-    .grid {
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
-      gap: 14px;
-      margin-bottom: 20px;
-    }
     .card {
       background: var(--panel);
       border: 1px solid var(--border);
       border-radius: 12px;
       padding: 16px;
+      margin-bottom: 20px;
     }
     .card h2 { margin: 0 0 12px; font-size: 15px; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }
-    .peer-card {
+    .peer-card, .release-card {
       display: flex;
       justify-content: space-between;
-      align-items: center;
-      padding: 10px 12px;
+      align-items: flex-start;
+      gap: 14px;
+      padding: 12px 14px;
       border: 1px solid var(--border);
       border-radius: 10px;
-      margin-bottom: 8px;
+      margin-bottom: 10px;
       background: rgba(15, 23, 42, 0.5);
+    }
+    .release-body {
+      margin-top: 6px;
+      font-size: 13px;
+      color: #cbd5e1;
+      white-space: pre-wrap;
     }
     .badge {
       display: inline-block;
@@ -88,8 +103,9 @@
     }
     .badge.ok { background: rgba(34, 197, 94, 0.16); color: #4ade80; }
     .badge.warn { background: rgba(245, 158, 11, 0.16); color: #fbbf24; }
+    .badge.info { background: rgba(56, 189, 248, 0.16); color: #38bdf8; }
     .badge.off { background: rgba(148, 163, 184, 0.15); color: #94a3b8; }
-    .toolbar { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 12px; }
+    .toolbar { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 12px; flex-wrap: wrap; }
     input[type="search"] {
       background: #0f172a;
       color: var(--text);
@@ -110,16 +126,40 @@
       padding: 2px 6px;
       border-radius: 6px;
     }
+    .meta-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      gap: 10px;
+      margin-bottom: 16px;
+      font-size: 13px;
+    }
+    .meta-item {
+      background: rgba(15, 23, 42, 0.5);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 12px;
+    }
     .empty { color: var(--muted); font-size: 13px; padding: 8px 0; }
   </style>
 </head>
 <body>
   <div class="container">
+    <div id="updateBanner" class="banner">
+      <div>
+        <strong>🎉 Új FilePass verzió érhető el: <span id="bannerVersion">-</span></strong>
+        <span class="sub"> (jelenlegi: <span id="bannerCurrent">-</span>)</span>
+      </div>
+      <div class="actions">
+        <button class="primary" id="bannerInstallBtn" onclick="installLatestFromBanner()">Frissítés most</button>
+        <button onclick="document.getElementById('about').scrollIntoView({behavior:'smooth'})">Újdonságok megtekintése</button>
+      </div>
+    </div>
+
     <header>
       <div class="brand">
         <div id="logo"></div>
         <div>
-          <h1>FilePass <span id="statusBadge" class="badge">Betöltés…</span></h1>
+          <h1>FilePass <span id="appVer" class="badge info">v-</span> <span id="statusBadge" class="badge">Betöltés…</span></h1>
           <div class="sub">
             Eszköz: <strong id="deviceName">-</strong> · Mappa: <code id="syncDir">-</code> · Kulcs: <code id="syncKey">-</code>
           </div>
@@ -130,15 +170,16 @@
         <button class="primary" onclick="postAction('/api/sync-now')">Szinkronizálás most</button>
         <button id="pauseBtn" onclick="postAction('/api/toggle-pause')">Szüneteltetés</button>
         <button onclick="postAction('/api/open-folder')">Mappa megnyitása</button>
+        <button onclick="document.getElementById('about').scrollIntoView({behavior:'smooth'})">Névjegy & Verziók</button>
       </div>
     </header>
 
-    <div class="card" style="margin-bottom: 20px;">
+    <div class="card">
       <h2>Csatlakoztatott és ismert társgépek</h2>
       <div id="peersList" class="empty">Betöltés…</div>
     </div>
 
-    <div class="card" style="margin-bottom: 20px;">
+    <div class="card">
       <div class="toolbar">
         <h2 style="margin: 0;">Fájlok szinkronizálási állapota</h2>
         <input type="search" id="searchInput" placeholder="Keresés fájlnévre…" oninput="renderFiles()" />
@@ -159,6 +200,23 @@
       <h2>Biztonságos kuka (<code>.filepass-trash</code>)</h2>
       <div id="trashList" class="empty">Üres</div>
     </div>
+
+    <div class="card" id="about">
+      <div class="toolbar">
+        <h2 style="margin: 0;">Névjegy és verziókezelés</h2>
+        <button id="checkUpdatesBtn" onclick="checkUpdates()">Frissítések keresése</button>
+      </div>
+
+      <div class="meta-grid">
+        <div class="meta-item"><div class="sub">Verzió</div><strong id="metaVersion">-</strong></div>
+        <div class="meta-item"><div class="sub">Fejlesztő</div><strong id="metaDeveloper">-</strong></div>
+        <div class="meta-item"><div class="sub">Platform</div><code id="metaTarget">-</code></div>
+        <div class="meta-item"><div class="sub">Weboldal / GitHub</div><strong id="metaRepo">-</strong></div>
+      </div>
+
+      <div id="updateMessage" class="sub" style="margin-bottom: 10px;"></div>
+      <div id="releasesList" class="empty">Kiadások betöltése a GitHubról…</div>
+    </div>
   </div>
 
   <script>
@@ -175,6 +233,10 @@
       return (b / 1073741824).toFixed(2) + ' GB';
     }
 
+    function escapeHtml(s) {
+      return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+    }
+
     function connBadge(peer) {
       if (!peer.online) return '<span class="badge off">⚪ Offline</span>';
       if (peer.connection_kind === 'lan') return '<span class="badge ok">⚡ Helyi hálózat (LAN)</span>';
@@ -183,18 +245,66 @@
     }
 
     async function postAction(path, body = null) {
-      await fetch(path + '?token=' + encodeURIComponent(TOKEN), {
+      const res = await fetch(path + '?token=' + encodeURIComponent(TOKEN), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'X-FilePass-Token': TOKEN },
         body: body ? JSON.stringify(body) : '{}'
       });
       await loadDashboard();
+      return res;
     }
 
     async function copyKey() {
       if (!latestData) return;
       await navigator.clipboard.writeText(latestData.key);
       alert('Kulcs kimásolva: ' + latestData.key);
+    }
+
+    async function checkUpdates() {
+      const btn = document.getElementById('checkUpdatesBtn');
+      btn.disabled = true;
+      btn.textContent = 'Keresés…';
+      try {
+        await fetch('/api/updates/check?token=' + encodeURIComponent(TOKEN), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-FilePass-Token': TOKEN },
+          body: '{}'
+        });
+        await loadDashboard();
+      } finally {
+        btn.disabled = false;
+        btn.textContent = 'Frissítések keresése';
+      }
+    }
+
+    function installLatestFromBanner() {
+      if (!latestData || !latestData.update.latest_version) return;
+      installVersion(latestData.update.latest_version, true);
+    }
+
+    async function installVersion(tag, isUpgrade) {
+      const verb = isUpgrade ? 'frissíteni' : 'visszaállni';
+      if (!confirm(`Biztosan szeretnél ${verb} erre a verzióra: ${tag}? A FilePass letölti, ellenőrzi a SHA-256 aláírást, majd újraindul.`)) {
+        return;
+      }
+      const msgEl = document.getElementById('updateMessage');
+      msgEl.textContent = `Letöltés és telepítés folyamatban (${tag})…`;
+      try {
+        const res = await fetch('/api/updates/install?token=' + encodeURIComponent(TOKEN), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-FilePass-Token': TOKEN },
+          body: JSON.stringify({ tag })
+        });
+        const json = await res.json();
+        if (!res.ok || !json.ok) {
+          msgEl.textContent = 'Hiba a telepítéskor: ' + (json.error || res.statusText);
+          return;
+        }
+        msgEl.textContent = `✅ Sikeres telepítés (${json.installed})! A FilePass újraindul… Nyisd meg újra a menüsáv ikonról a friss felületet.`;
+        document.getElementById('updateBanner').classList.remove('visible');
+      } catch (e) {
+        msgEl.textContent = 'Hiba a telepítéskor: ' + e;
+      }
     }
 
     function renderFiles() {
@@ -213,14 +323,75 @@
           badge = `<span class="badge ok">✅ Mindenhol szinkronizálva (${f.synced_peers}/${f.total_peers} társ)</span>`;
         } else {
           const miss = f.missing_peers.join(', ');
-          badge = `<span class="badge warn">🔄 Részben (${f.synced_peers}/${f.total_peers}) — vár: ${miss}</span>`;
+          badge = `<span class="badge warn">🔄 Részben (${f.synced_peers}/${f.total_peers}) — vár: ${escapeHtml(miss)}</span>`;
         }
         return `<tr><td><code>${escapeHtml(f.path)}</code></td><td>${fmtBytes(f.size)}</td><td>${badge}</td></tr>`;
       }).join('');
     }
 
-    function escapeHtml(s) {
-      return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+    function renderUpdates(data) {
+      const upd = data.update;
+      const meta = data.app_meta;
+      document.getElementById('appVer').textContent = meta.version;
+      document.getElementById('metaVersion').textContent = meta.version;
+      document.getElementById('metaDeveloper').textContent = meta.developer;
+      document.getElementById('metaTarget').textContent = meta.target;
+      document.getElementById('metaRepo').textContent = `${upd.repo} · ${meta.website}`;
+
+      const banner = document.getElementById('updateBanner');
+      if (upd.update_available && upd.latest_version) {
+        document.getElementById('bannerVersion').textContent = upd.latest_version;
+        document.getElementById('bannerCurrent').textContent = meta.version;
+        banner.classList.add('visible');
+      } else {
+        banner.classList.remove('visible');
+      }
+
+      const msgEl = document.getElementById('updateMessage');
+      if (upd.last_error) {
+        msgEl.textContent = 'Frissítési hiba: ' + upd.last_error;
+      } else if (upd.last_checked_ms > 0) {
+        const dt = new Date(upd.last_checked_ms).toLocaleTimeString('hu-HU');
+        msgEl.textContent = upd.update_available
+          ? `Új verzió elérhető (${upd.latest_version}) — utoljára ellenőrizve: ${dt}`
+          : `Naprakész (${meta.version}) — utoljára ellenőrizve: ${dt}`;
+      }
+
+      const relEl = document.getElementById('releasesList');
+      if (!upd.releases || !upd.releases.length) {
+        relEl.innerHTML = '<div class="empty">Még nincs letöltött kiadási lista. Kattints a "Frissítések keresése" gombra!</div>';
+        return;
+      }
+
+      relEl.innerHTML = upd.releases.map(r => {
+        let badge = '<span class="badge off">Korábbi verzió</span>';
+        let actionBtn = '';
+        if (r.is_current) {
+          badge = '<span class="badge ok">✓ Telepített (jelenlegi)</span>';
+        } else if (r.is_newer) {
+          badge = '<span class="badge info">⬆️ Újabb verzió</span>';
+          if (r.has_asset) {
+            actionBtn = `<button class="primary" onclick="installVersion('${escapeHtml(r.tag)}', true)">Frissítés erre</button>`;
+          }
+        } else if (r.is_older && r.has_asset) {
+          actionBtn = `<button onclick="installVersion('${escapeHtml(r.tag)}', false)">Visszaállás erre</button>`;
+        }
+        const notes = r.body ? escapeHtml(r.body) : 'Nincs leírás ehhez a kiadáshoz.';
+        return `
+          <div class="release-card">
+            <div style="flex: 1;">
+              <div>
+                <strong>${escapeHtml(r.name || r.tag)}</strong>
+                <code>${escapeHtml(r.tag)}</code>
+                ${r.published_at ? `<span class="sub"> · ${escapeHtml(r.published_at)}</span>` : ''}
+                ${badge}
+              </div>
+              <div class="release-body">${notes}</div>
+            </div>
+            <div>${actionBtn}</div>
+          </div>
+        `;
+      }).join('');
     }
 
     async function loadDashboard() {
@@ -256,6 +427,7 @@
         }
 
         renderFiles();
+        renderUpdates(data);
 
         const trashEl = document.getElementById('trashList');
         if (!data.trash.length) {
@@ -274,7 +446,7 @@
     }
 
     loadDashboard();
-    setInterval(loadDashboard, 2000);
+    setInterval(loadDashboard, 2500);
   </script>
 </body>
 </html>

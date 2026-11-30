@@ -33,6 +33,8 @@ impl Role {
     }
 }
 
+pub const DEFAULT_UPDATE_REPO: &str = "skillpass-id/filepass";
+
 #[derive(Debug, Clone)]
 pub struct Config {
     pub key: String,
@@ -42,6 +44,7 @@ pub struct Config {
     pub device_name: String,
     pub sync_interval_secs: u64,
     pub auth_mode: AuthMode,
+    pub update_repo: String,
 }
 
 pub fn config_dir() -> Result<PathBuf> {
@@ -184,6 +187,9 @@ impl Config {
             _ => AuthMode::PreSharedKey { key: key.clone() },
         };
 
+        let update_repo = get("FILEPASS_UPDATE_REPO")
+            .unwrap_or_else(|| DEFAULT_UPDATE_REPO.to_string());
+
         Ok(Self {
             key,
             normalized_key,
@@ -192,6 +198,7 @@ impl Config {
             device_name,
             sync_interval_secs,
             auth_mode,
+            update_repo,
         })
     }
 
@@ -209,6 +216,7 @@ impl Config {
              FILEPASS_DEVICE_NAME={}\n\
              FILEPASS_SYNC_INTERVAL_SECS={}\n\
              FILEPASS_AUTH_MODE=psk\n\
+             FILEPASS_UPDATE_REPO={}\n\
              \n\
              # Jövőbeli SkillPass.ID OAuth belépéshez fenntartva:\n\
              # SKILLPASS_ISSUER=https://skillpass.id\n\
@@ -217,7 +225,8 @@ impl Config {
             self.role.as_str(),
             self.sync_dir.display(),
             self.device_name,
-            self.sync_interval_secs
+            self.sync_interval_secs,
+            self.update_repo
         );
 
         let tmp = env_path.with_extension("env.tmp");

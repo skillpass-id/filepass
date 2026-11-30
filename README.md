@@ -2,7 +2,10 @@
 
 Titkosított, peer-to-peer fájlszinkronizáló **helyi hálózaton (LAN mDNS) és interneten keresztül**, egyetlen `.env` szinkronizációs kulccsal, Rustban írva.
 
-## Főbb jellemzők (`v0.2.0`)
+## Főbb jellemzők (`v0.3.0`)
+
+- **Automatikus frissítésfigyelő, 1 kattintásos frissítés és visszaállás (rollback):** A program automatikusan ellenőrzi a GitHub Releases kiadásokat, a menüsávban és a webes felületen is jelzi az új verziót, SHA-256 ellenőrzéssel telepít vagy áll vissza bármely korábbi verzióra (`filepass update` / `filepass versions`).
+- **Névjegy és változásnapló:** A helyi UI *Névjegy és verziókezelés* szekciójában minden kiadás változásai és fejlesztői adatai (*SuperSkiller.com ZRt. · Kerek István*) áttekinthetők.
 
 - **Helyi hálózat (LAN) + Internetes P2P:** Ha két gép ugyanazon a Wi-Fi-n / routeren van, mDNS segítségével internet nélkül is megtalálják egymást és közvetlenül a helyi hálózaton küldik az adatot; távolról pedig QUIC hole-punching + titkosított relay biztosítja az elérést.
 - **Monokróm felső/alsó tálca ikon + színes mappa-ikon:**
@@ -41,6 +44,8 @@ filepass init --key FP-...  # Csatlakozás meglévő kulccsal
 filepass key                # Aktuális kulcs kiírása
 filepass status             # Végpont ID, társgépek és helyi UI link
 filepass ui                 # Állapotfelület megnyitása böngészőben
+filepass versions           # Elérhető GitHub kiadások és változásnapló listázása
+filepass update             # Frissítés a legújabb verzióra (vagy: --version v0.2.0)
 filepass pin-folder         # Mappa kitűzése a Kedvencek / Gyors elérés közé
 filepass install-autostart  # Automatikus indulás engedélyezése
 filepass uninstall-autostart

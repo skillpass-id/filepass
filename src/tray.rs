@@ -14,6 +14,7 @@ use crate::auth::{format_key, generate_sync_key, normalize_key};
 use crate::config::{Config, Role};
 use crate::engine::{EngineCommand, EngineStatus};
 use crate::places::{open_in_file_manager, open_url};
+use crate::updater::CURRENT_VERSION;
 
 #[cfg(target_os = "macos")]
 const TRAY_ICON_PNG: &[u8] = include_bytes!("../assets/tray-icon-template.png");
@@ -27,6 +28,7 @@ const TRAY_ICON_BLACK_PNG: &[u8] = include_bytes!("../assets/tray-icon-black.png
 enum UiEvent {
     Menu(MenuEvent),
     Status(EngineStatus),
+    EngineExited,
 }
 
 struct TrayMenuItems {
@@ -38,6 +40,7 @@ struct TrayMenuItems {
     copy_key: MenuItem,
     set_key: MenuItem,
     toggle_pause: MenuItem,
+    updates: MenuItem,
     skillpass_future: MenuItem,
     quit: MenuItem,
 }
@@ -66,6 +69,7 @@ impl FilePassTrayApp {
             copy_key: MenuItem::new("Kulcs másolása", true, None),
             set_key: MenuItem::new("Kulcs beállítása / cseréje…", true, None),
             toggle_pause: MenuItem::new("Szüneteltetés", true, None),
+            updates: MenuItem::new(format!("Verziók és frissítés (v{CURRENT_VERSION})"), true, None),
             skillpass_future: MenuItem::new("SkillPass.ID belépés (hamarosan)", false, None),
             quit: MenuItem::new("Kilépés", true, None),
         };
@@ -112,6 +116,17 @@ impl FilePassTrayApp {
             "Szüneteltetés"
         };
         let _ = self.items.toggle_pause.set_text(pause_label);
+        if let Some(ref upd_tag) = st.available_update {
+            let _ = self
+                .items
+                .updates
+                .set_text(format!("⬆️ Új verzió: {upd_tag} — Frissítés!"));
+        } else {
+            let _ = self
+                .items
+                .updates
+                .set_text(format!("Verziók és frissítés (v{CURRENT_VERSION})"));
+        }
         if let Some(tray) = &self.tray
             && !st.endpoint_id.is_empty()
         {
@@ -140,6 +155,7 @@ impl ApplicationHandler<UiEvent> for FilePassTrayApp {
         let _ = menu.append(&self.items.set_key);
         let _ = menu.append(&self.items.toggle_pause);
         let _ = menu.append(&PredefinedMenuItem::separator());
+        let _ = menu.append(&self.items.updates);
         let _ = menu.append(&self.items.skillpass_future);
         let _ = menu.append(&self.items.quit);
 
@@ -171,11 +187,16 @@ impl ApplicationHandler<UiEvent> for FilePassTrayApp {
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UiEvent) {
         match event {
+            UiEvent::EngineExited => {
+                event_loop.exit();
+            }
             UiEvent::Status(st) => self.apply_status(&st),
             UiEvent::Menu(ev) => {
                 let id = ev.id;
                 if id == self.items.open_ui.id() {
                     open_url(&self.ui_url);
+                } else if id == self.items.updates.id() {
+                    open_url(&format!("{}#about", self.ui_url));
                 } else if id == self.items.open_folder.id() {
                     open_in_file_manager(&self.cfg.sync_dir);
                 } else if id == self.items.sync_now.id() {
@@ -237,6 +258,7 @@ pub fn run_tray_loop(
                     break;
                 }
             }
+            let _ = proxy.send_event(UiEvent::EngineExited);
         });
     });
 

@@ -76,6 +76,9 @@ jobs:
     runs-on: ubuntu-latest
     if: startsWith(github.ref, 'refs/tags/v')
     steps:
+      - name: Checkout repository for CHANGELOG
+        uses: actions/checkout@v4
+
       - name: Download all artifacts
         uses: actions/download-artifact@v4
         with:
@@ -85,10 +88,27 @@ jobs:
       - name: Combine checksums
         run: cat artifacts/*.sha256 > artifacts/checksums.txt
 
+      - name: Extract changelog section
+        shell: bash
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          python3 - <<'PY' > release_notes.md
+          import os, re
+          tag = os.environ["GITHUB_REF_NAME"]
+          with open("CHANGELOG.md", "r", encoding="utf-8") as f:
+              text = f.read()
+          m = re.search(rf"^##\s+{re.escape(tag)}\s*\n(.*?)(?=^##\s+|\Z)", text, re.M | re.S)
+          if m:
+              print(m.group(1).strip())
+          PY
+          if [ ! -s release_notes.md ]; then
+            echo "FilePass ${TAG} kiadás." > release_notes.md
+          fi
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          generate_release_notes: true
+          body_path: release_notes.md
           files: |
             artifacts/*.tar.gz
             artifacts/*.zip

@@ -13,10 +13,12 @@ mod state;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 mod tray;
 mod ui;
+mod updater;
 
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -24,8 +26,8 @@ use tokio::sync::{mpsc, watch};
 
 use crate::auth::{derive_host_endpoint_id, format_key, generate_sync_key, normalize_key};
 use crate::config::{
-    Config, PeerStore, Role, dashboard_url_file_path, default_device_name, default_sync_dir,
-    env_file_path,
+    Config, DEFAULT_UPDATE_REPO, PeerStore, Role, dashboard_url_file_path, default_device_name,
+    default_sync_dir, env_file_path,
 };
 use crate::engine::{DashboardHandle, EngineCommand, EngineStatus, run_engine};
 use crate::places::{open_url, pin_sync_folder};
@@ -65,6 +67,14 @@ enum Commands {
     PinFolder,
     /// A futó FilePass helyi webes állapotfelületének megnyitása
     Ui,
+    /// Frissítés a legújabb vagy egy megadott GitHub verzióra (visszaállás is)
+    Update {
+        /// Cél verzió tag (pl. v0.2.0), alapértelmezett: latest
+        #[arg(long)]
+        version: Option<String>,
+    },
+    /// Elérhető GitHub kiadások és változásnapló listázása
+    Versions,
     /// Automatikus indulás telepítése bejelentkezéskor
     InstallAutostart,
     /// Automatikus indulás eltávolítása
@@ -89,6 +99,7 @@ fn ensure_or_auto_init() -> Result<(Config, bool)> {
         auth_mode: auth::AuthMode::PreSharedKey {
             key: String::new(),
         },
+        update_repo: DEFAULT_UPDATE_REPO.to_string(),
     };
     let saved = cfg.save_env()?;
     std::fs::create_dir_all(&cfg.sync_dir)?;
@@ -152,6 +163,7 @@ fn run_init(key_arg: Option<String>, dir_arg: Option<PathBuf>, auto: bool) -> Re
         auth_mode: auth::AuthMode::PreSharedKey {
             key: format_key(&normalized_key),
         },
+        update_repo: DEFAULT_UPDATE_REPO.to_string(),
     };
     let saved_path = cfg.save_env()?;
     std::fs::create_dir_all(&cfg.sync_dir)?;
@@ -175,13 +187,14 @@ fn print_status() -> Result<()> {
     let host_id = derive_host_endpoint_id(&cfg.normalized_key).to_string();
     let peers = PeerStore::load_for_config(&cfg, &self_id)?;
 
-    println!("FilePass állapot");
+    println!("FilePass v{} állapot", updater::CURRENT_VERSION);
     println!("  Konfiguráció   : {}", env_file_path()?.display());
     println!("  Kulcs          : {}", cfg.key);
     println!("  Hitelesítés    : {:?}", cfg.auth_mode);
     println!("  Szerepkör      : {}", cfg.role.as_str());
     println!("  Eszköz neve    : {}", cfg.device_name);
     println!("  Szinkron mappa : {}", cfg.sync_dir.display());
+    println!("  Frissítő repó  : {}", cfg.update_repo);
     println!("  Endpoint ID    : {self_id}");
     println!("  Host ID        : {host_id}");
     println!("  Ismert társak  : {}", peers.peers.len());
@@ -209,11 +222,75 @@ fn open_running_ui() -> Result<()> {
     anyhow::bail!("A FilePass háttérfolyamat jelenleg nem fut. Indítsd el a `filepass` paranccsal!");
 }
 
+fn configured_update_repo() -> String {
+    Config::load()
+        .map(|c| c.update_repo)
+        .unwrap_or_else(|_| DEFAULT_UPDATE_REPO.to_string())
+}
+
+fn run_versions_cli() -> Result<()> {
+    let repo = configured_update_repo();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let status = rt.block_on(updater::check_updates_status(&repo));
+
+    println!("FilePass jelenlegi verzió: v{} ({})", status.current_version, status.target);
+    println!("GitHub repó: {}", status.repo);
+    if let Some(err) = status.last_error {
+        anyhow::bail!("Nem sikerült lekérni a kiadásokat: {err}");
+    }
+    for r in status.releases {
+        let mark = if r.is_current {
+            " [TELEPÍTETT]"
+        } else if r.is_newer {
+            " [ÚJABB]"
+        } else {
+            ""
+        };
+        println!("\n* {} ({}){}", r.tag, r.published_at, mark);
+        if !r.body.trim().is_empty() {
+            for line in r.body.lines() {
+                println!("  {line}");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn run_update_cli(version: Option<String>) -> Result<()> {
+    let repo = configured_update_repo();
+    let target = version.unwrap_or_else(|| "latest".to_string());
+    println!("FilePass frissítés letöltése ({repo} -> {target})...");
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let installed = rt.block_on(updater::install_release_tag(&repo, &target))?;
+    println!("Sikeresen telepítve: {installed}!");
+    println!("Ha a háttérfolyamat már fut, indítsd újra (vagy válassz frissítést a tálca menüből).");
+    Ok(())
+}
+
+fn restart_into_current_exe() -> Result<()> {
+    let exe = std::env::current_exe()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        let err = std::process::Command::new(exe).exec();
+        Err(err.into())
+    }
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new(exe).spawn()?;
+        Ok(())
+    }
+}
+
 fn run_headless(cfg: Config) -> Result<()> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
-    rt.block_on(async move {
+    let should_restart = rt.block_on(async move {
         let (cmd_tx, cmd_rx) = mpsc::channel(16);
         let (status_tx, status_rx) = watch::channel(EngineStatus {
             endpoint_id: String::new(),
@@ -222,6 +299,7 @@ fn run_headless(cfg: Config) -> Result<()> {
             last_sync: None,
             paused: false,
             state_label: "Indítás…".to_string(),
+            available_update: None,
         });
 
         let dashboard = Arc::new(DashboardHandle::new(cfg.clone(), status_rx, cmd_tx.clone()));
@@ -236,16 +314,22 @@ fn run_headless(cfg: Config) -> Result<()> {
         });
 
         println!(
-            "FilePass háttér-szinkron elindult ({}, mappa: {})",
+            "FilePass v{} háttér-szinkron elindult ({}, mappa: {})",
+            updater::CURRENT_VERSION,
             cfg.key,
             cfg.sync_dir.display()
         );
-        let res = run_engine(cfg, cmd_rx, status_tx, Some(dashboard)).await;
+        let res = run_engine(cfg, cmd_rx, status_tx, Some(Arc::clone(&dashboard))).await;
         if let Ok(p) = dashboard_url_file_path() {
             let _ = std::fs::remove_file(p);
         }
-        res
-    })
+        res.map(|_| dashboard.restart_flag.load(Ordering::SeqCst))
+    })?;
+
+    if should_restart {
+        restart_into_current_exe()?;
+    }
+    Ok(())
 }
 
 fn run_default_mode(cfg: Config) -> Result<()> {
@@ -259,6 +343,7 @@ fn run_default_mode(cfg: Config) -> Result<()> {
             last_sync: None,
             paused: false,
             state_label: "Indítás…".to_string(),
+            available_update: None,
         });
 
         let dashboard = Arc::new(DashboardHandle::new(
@@ -291,21 +376,11 @@ fn run_default_mode(cfg: Config) -> Result<()> {
         });
 
         let ui_url = ui_url_rx.recv().unwrap_or_default();
-        let restart = tray::run_tray_loop(cfg, ui_url, cmd_tx, status_rx)?;
+        let tray_restart = tray::run_tray_loop(cfg, ui_url, cmd_tx, status_rx)?;
         let _ = engine_handle.join();
 
-        if restart {
-            let exe = std::env::current_exe()?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::process::CommandExt;
-                let err = std::process::Command::new(exe).exec();
-                return Err(err.into());
-            }
-            #[cfg(windows)]
-            {
-                let _ = std::process::Command::new(exe).spawn()?;
-            }
+        if tray_restart || dashboard.restart_flag.load(Ordering::SeqCst) {
+            restart_into_current_exe()?;
         }
         Ok(())
     }
@@ -317,6 +392,7 @@ fn run_default_mode(cfg: Config) -> Result<()> {
 }
 
 fn main() -> Result<()> {
+    updater::cleanup_old_binary();
     let cli = Cli::parse();
 
     match cli.command {
@@ -340,6 +416,8 @@ fn main() -> Result<()> {
             pin_sync_folder(&cfg.sync_dir)
         }
         Some(Commands::Ui) => open_running_ui(),
+        Some(Commands::Update { version }) => run_update_cli(version),
+        Some(Commands::Versions) => run_versions_cli(),
         Some(Commands::InstallAutostart) => autostart::install_autostart(),
         Some(Commands::UninstallAutostart) => autostart::uninstall_autostart(),
     }
