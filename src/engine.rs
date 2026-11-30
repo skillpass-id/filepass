@@ -1,25 +1,29 @@
-use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use chrono::Local;
-use iroh::{Endpoint, EndpointId, endpoint::presets};
-use notify::{EventKind, RecursiveMode, Watcher};
+use iroh::{Endpoint, EndpointId, TransportAddr, endpoint::presets};
+use iroh_mdns_address_lookup::MdnsAddressLookup;
+use notify::{EventKind, RecursiveMode, Watcher as NotifyWatcher};
 use rand::RngCore;
-use tokio::sync::{Mutex, mpsc, watch};
+use serde::{Deserialize, Serialize};
+use tokio::sync::{Mutex, RwLock, mpsc, watch};
 
 use crate::auth::{compute_hello_mac, derive_room_auth_key};
-use crate::config::{Config, PeerStore, peers_file_path, state_file_path};
+use crate::config::{Config, PeerStore, peer_snapshots_file_path, peers_file_path, state_file_path};
 use crate::protocol::{
     ALPN, ControlMsg, recv_control, recv_file_stream, send_control, send_file_stream,
 };
 use crate::state::{
-    EntryState, SyncState, compute_sync_plan, move_to_trash, reconcile_local_dir, should_ignore,
+    EntryState, IgnoreRules, SyncState, compute_sync_plan, move_to_trash, now_unix_ms,
+    reconcile_local_dir, save_conflict_copy, should_ignore,
 };
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct EngineStatus {
     pub endpoint_id: String,
     pub connected_peers: usize,
@@ -29,11 +33,99 @@ pub struct EngineStatus {
     pub state_label: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PeerSnapshot {
+    pub endpoint_id: String,
+    pub device_name: String,
+    pub online: bool,
+    pub connection_kind: String,
+    pub last_seen_ms: u64,
+    pub manifest: BTreeMap<String, EntryState>,
+}
+
 #[derive(Debug)]
 pub enum EngineCommand {
     SyncNow,
     TogglePause,
     Shutdown,
+}
+
+pub struct DashboardHandle {
+    pub cfg: Config,
+    pub status: watch::Receiver<EngineStatus>,
+    pub local_state: RwLock<SyncState>,
+    pub peer_snapshots: RwLock<BTreeMap<String, PeerSnapshot>>,
+    pub cmd_tx: mpsc::Sender<EngineCommand>,
+}
+
+impl DashboardHandle {
+    pub fn new(
+        cfg: Config,
+        status: watch::Receiver<EngineStatus>,
+        cmd_tx: mpsc::Sender<EngineCommand>,
+    ) -> Self {
+        let local_state = state_file_path()
+            .ok()
+            .and_then(|p| SyncState::load(&p).ok())
+            .unwrap_or_default();
+        let peer_snapshots = peer_snapshots_file_path()
+            .ok()
+            .map(|p| load_peer_snapshots(&p))
+            .unwrap_or_default();
+        Self {
+            cfg,
+            status,
+            local_state: RwLock::new(local_state),
+            peer_snapshots: RwLock::new(peer_snapshots),
+            cmd_tx,
+        }
+    }
+}
+
+fn load_peer_snapshots(path: &Path) -> BTreeMap<String, PeerSnapshot> {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return BTreeMap::new();
+    };
+    serde_json::from_str(&raw).unwrap_or_default()
+}
+
+fn save_peer_snapshots(path: &Path, snaps: &BTreeMap<String, PeerSnapshot>) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, serde_json::to_string_pretty(snaps)?)?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+fn is_lan_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_private() || v4.is_loopback() || v4.is_link_local(),
+        IpAddr::V6(v6) => v6.is_loopback() || v6.is_unique_local() || v6.is_unicast_link_local(),
+    }
+}
+
+fn classify_connection_kind(conn: &iroh::endpoint::Connection) -> String {
+    let paths = conn.paths();
+    if let Some(selected) = paths.iter().find(|p| p.is_selected()) {
+        return match selected.remote_addr() {
+            TransportAddr::Ip(sock) if is_lan_ip(sock.ip()) => "lan".to_string(),
+            TransportAddr::Ip(_) => "direct".to_string(),
+            TransportAddr::Relay(_) => "relay".to_string(),
+            _ => "relay".to_string(),
+        };
+    }
+    for p in paths.iter() {
+        if let TransportAddr::Ip(sock) = p.remote_addr() {
+            return if is_lan_ip(sock.ip()) {
+                "lan".to_string()
+            } else {
+                "direct".to_string()
+            };
+        }
+    }
+    "relay".to_string()
 }
 
 struct NodeCtx {
@@ -42,8 +134,10 @@ struct NodeCtx {
     room_auth_key: [u8; 32],
     state_path: PathBuf,
     peers_path: PathBuf,
+    snapshots_path: PathBuf,
     sync_lock: Mutex<()>,
     peers: Mutex<PeerStore>,
+    dashboard: Option<Arc<DashboardHandle>>,
     suppress_watch_until: StdMutex<Option<std::time::Instant>>,
 }
 
@@ -83,7 +177,64 @@ impl NodeCtx {
         if reconcile_local_dir(&self.cfg.sync_dir, &mut state)? {
             state.save(&self.state_path)?;
         }
+        if let Some(dash) = &self.dashboard {
+            *dash.local_state.write().await = state.clone();
+        }
         Ok(state)
+    }
+
+    async fn publish_local_state(&self, state: &SyncState) {
+        if let Some(dash) = &self.dashboard {
+            *dash.local_state.write().await = state.clone();
+        }
+    }
+
+    async fn record_peer_snapshot(
+        &self,
+        endpoint_id: &str,
+        device_name: &str,
+        connection_kind: &str,
+        manifest: BTreeMap<String, EntryState>,
+    ) {
+        let Some(dash) = &self.dashboard else {
+            return;
+        };
+        let snap = PeerSnapshot {
+            endpoint_id: endpoint_id.to_string(),
+            device_name: device_name.to_string(),
+            online: true,
+            connection_kind: connection_kind.to_string(),
+            last_seen_ms: now_unix_ms(),
+            manifest,
+        };
+        let mut guard = dash.peer_snapshots.write().await;
+        guard.insert(endpoint_id.to_string(), snap);
+        let _ = save_peer_snapshots(&self.snapshots_path, &guard);
+    }
+
+    async fn mark_peer_offline(&self, endpoint_id: &str) {
+        let Some(dash) = &self.dashboard else {
+            return;
+        };
+        let mut guard = dash.peer_snapshots.write().await;
+        if let Some(snap) = guard.get_mut(endpoint_id) {
+            snap.online = false;
+            let _ = save_peer_snapshots(&self.snapshots_path, &guard);
+        } else {
+            let short = &endpoint_id[..8.min(endpoint_id.len())];
+            guard.insert(
+                endpoint_id.to_string(),
+                PeerSnapshot {
+                    endpoint_id: endpoint_id.to_string(),
+                    device_name: format!("Gép ({short}…)"),
+                    online: false,
+                    connection_kind: "offline".to_string(),
+                    last_seen_ms: 0,
+                    manifest: BTreeMap::new(),
+                },
+            );
+            let _ = save_peer_snapshots(&self.snapshots_path, &guard);
+        }
     }
 }
 
@@ -91,6 +242,7 @@ pub async fn run_engine(
     cfg: Config,
     mut cmd_rx: mpsc::Receiver<EngineCommand>,
     status_tx: watch::Sender<EngineStatus>,
+    dashboard: Option<Arc<DashboardHandle>>,
 ) -> Result<()> {
     std::fs::create_dir_all(&cfg.sync_dir)
         .with_context(|| format!("Failed to create sync dir {}", cfg.sync_dir.display()))?;
@@ -99,6 +251,7 @@ pub async fn run_engine(
     let room_auth_key = derive_room_auth_key(&cfg.normalized_key);
     let state_path = state_file_path()?;
     let peers_path = peers_file_path()?;
+    let snapshots_path = peer_snapshots_file_path()?;
 
     let endpoint = Endpoint::builder(presets::N0)
         .secret_key(secret_key)
@@ -106,6 +259,20 @@ pub async fn run_engine(
         .bind()
         .await
         .context("Failed to bind iroh P2P endpoint")?;
+
+    // Enable mDNS LAN discovery (best-effort; falls back cleanly if blocked).
+    let _mdns = match MdnsAddressLookup::builder().build(endpoint.id()) {
+        Ok(mdns) => {
+            if let Ok(al) = endpoint.address_lookup() {
+                al.add(mdns.clone());
+            }
+            Some(mdns)
+        }
+        Err(e) => {
+            eprintln!("[mdns] Local LAN discovery unavailable: {e}");
+            None
+        }
+    };
 
     let self_id = endpoint.id().to_string();
     let peer_store = PeerStore::load_from_path(&peers_path, &cfg, &self_id)?;
@@ -117,8 +284,10 @@ pub async fn run_engine(
         room_auth_key,
         state_path,
         peers_path,
+        snapshots_path,
         sync_lock: Mutex::new(()),
         peers: Mutex::new(peer_store),
+        dashboard,
         suppress_watch_until: StdMutex::new(None),
     });
 
@@ -192,10 +361,11 @@ pub async fn run_engine(
             if watch_ctx.is_watch_suppressed() {
                 return;
             }
+            let ignore = IgnoreRules::load(&watch_ctx.cfg.sync_dir);
             let relevant = event.paths.iter().any(|p| {
                 p.strip_prefix(&watch_ctx.cfg.sync_dir)
                     .ok()
-                    .map(|rel| !should_ignore(&rel.to_string_lossy().replace('\\', "/")))
+                    .map(|rel| !ignore.matches(&rel.to_string_lossy().replace('\\', "/")))
                     .unwrap_or(false)
             });
             if relevant {
@@ -241,7 +411,6 @@ pub async fn run_engine(
                 }
             }
             Some(_) = watch_rx.recv() => {
-                // Coalesce burst file events.
                 tokio::time::sleep(Duration::from_millis(800)).await;
                 while watch_rx.try_recv().is_ok() {}
                 if !paused {
@@ -290,9 +459,11 @@ async fn run_sync_round(
                 reachable += 1;
             }
             Ok(Err(e)) => {
+                ctx.mark_peer_offline(peer_str).await;
                 eprintln!("[sync] Peer {} unreachable/error: {e:#}", &peer_str[..8.min(peer_str.len())]);
             }
             Err(_) => {
+                ctx.mark_peer_offline(peer_str).await;
                 eprintln!("[sync] Peer {} timed out", &peer_str[..8.min(peer_str.len())]);
             }
         }
@@ -322,12 +493,14 @@ async fn apply_pull_phase(
     remote_state: &SyncState,
 ) -> Result<bool> {
     let plan = compute_sync_plan(local_state, remote_state);
+    let conflict_set: BTreeSet<String> = plan.conflict_files.iter().cloned().collect();
     let mut changed = false;
 
     for (path, deleted_at_ms) in plan.adopt_tombstones {
         local_state
             .entries
-            .insert(path, EntryState::Deleted { deleted_at_ms });
+            .insert(path.clone(), EntryState::Deleted { deleted_at_ms });
+        local_state.last_synced_hashes.remove(&path);
         changed = true;
     }
 
@@ -340,22 +513,58 @@ async fn apply_pull_phase(
         local_state
             .entries
             .insert(path.clone(), EntryState::Deleted { deleted_at_ms });
+        local_state.last_synced_hashes.remove(&path);
         println!("[sync] Moved deleted file to trash: {path}");
         changed = true;
     }
 
     for path in plan.pull_files {
+        if conflict_set.contains(&path) {
+            ctx.mark_internal_write();
+            match save_conflict_copy(&ctx.cfg.sync_dir, &path, &ctx.cfg.device_name) {
+                Ok(copy_path) => {
+                    println!("[conflict] Saved local edit before overwrite: {}", copy_path.display());
+                }
+                Err(e) => {
+                    eprintln!("[conflict] Could not save conflict copy for {path}: {e:#}");
+                }
+            }
+        }
+
         send_control(send, &ControlMsg::RequestFile { path: path.clone() }).await?;
         ctx.mark_internal_write();
         if let Some(new_entry) = recv_file_stream(recv, &ctx.cfg.sync_dir, &path).await? {
+            if let EntryState::Present { ref sha256, .. } = new_entry {
+                local_state
+                    .last_synced_hashes
+                    .insert(path.clone(), sha256.clone());
+            }
             local_state.entries.insert(path.clone(), new_entry);
             println!("[sync] Synced file from peer: {path}");
             changed = true;
         }
     }
 
+    // Also update last_synced_hashes for files already identical on both peers.
+    for (path, entry) in &local_state.entries {
+        if should_ignore(path) {
+            continue;
+        }
+        if let (
+            EntryState::Present { sha256: l_hash, .. },
+            Some(EntryState::Present { sha256: r_hash, .. }),
+        ) = (entry, remote_state.entries.get(path))
+            && l_hash == r_hash
+        {
+            local_state
+                .last_synced_hashes
+                .insert(path.clone(), l_hash.clone());
+        }
+    }
+
     if changed {
         local_state.save(&ctx.state_path)?;
+        ctx.publish_local_state(local_state).await;
     }
     send_control(send, &ControlMsg::PhaseDone).await?;
     Ok(changed)
@@ -366,6 +575,7 @@ async fn serve_pull_phase(
     send: &mut iroh::endpoint::SendStream,
     recv: &mut iroh::endpoint::RecvStream,
     local_state: &SyncState,
+    remote_manifest: &mut BTreeMap<String, EntryState>,
 ) -> Result<()> {
     loop {
         match recv_control(recv).await? {
@@ -373,6 +583,7 @@ async fn serve_pull_phase(
                 match local_state.entries.get(&path) {
                     Some(entry) => {
                         send_file_stream(send, &ctx.cfg.sync_dir, &path, entry).await?;
+                        remote_manifest.insert(path, entry.clone());
                     }
                     None => {
                         send_control(send, &ControlMsg::FileNotFound { path }).await?;
@@ -420,13 +631,13 @@ async fn run_outgoing_session<A: Into<iroh::EndpointAddr>>(
     )
     .await?;
 
-    let (nonce_s, peer_mac, remote_peers) = match recv_control(&mut recv).await? {
+    let (peer_device_name, nonce_s, peer_mac, remote_peers) = match recv_control(&mut recv).await? {
         ControlMsg::HelloAck {
+            device_name,
             nonce,
             auth_mac,
             known_peers,
-            ..
-        } => (nonce, auth_mac, known_peers),
+        } => (device_name, nonce, auth_mac, known_peers),
         ControlMsg::Error { message } => bail!("Peer rejected connection: {message}"),
         other => bail!("Expected HelloAck, got {other:?}"),
     };
@@ -457,16 +668,21 @@ async fn run_outgoing_session<A: Into<iroh::EndpointAddr>>(
     )
     .await?;
 
-    let remote_entries = match recv_control(&mut recv).await? {
+    let mut remote_entries = match recv_control(&mut recv).await? {
         ControlMsg::Manifest { entries } => entries,
         other => bail!("Expected Manifest, got {other:?}"),
     };
     let remote_state = SyncState {
-        entries: remote_entries,
+        entries: remote_entries.clone(),
+        last_synced_hashes: BTreeMap::new(),
     };
 
     let changed = apply_pull_phase(ctx, &mut send, &mut recv, &mut local_state, &remote_state).await?;
-    serve_pull_phase(ctx, &mut send, &mut recv, &local_state).await?;
+    serve_pull_phase(ctx, &mut send, &mut recv, &local_state, &mut remote_entries).await?;
+
+    let conn_kind = classify_connection_kind(&conn);
+    ctx.record_peer_snapshot(&remote_id_str, &peer_device_name, &conn_kind, remote_entries)
+        .await;
 
     let _ = send.finish();
     conn.close(0u32.into(), b"done");
@@ -478,16 +694,17 @@ async fn handle_incoming_connection(incoming: iroh::endpoint::Incoming, ctx: &No
     let remote_id_str = conn.remote_id().to_string();
     let (mut send, mut recv) = conn.accept_bi().await?;
 
-    let (protocol_version, nonce_c, peer_mac, remote_peers) = match recv_control(&mut recv).await? {
-        ControlMsg::Hello {
-            protocol_version,
-            nonce,
-            auth_mac,
-            known_peers,
-            ..
-        } => (protocol_version, nonce, auth_mac, known_peers),
-        other => bail!("Expected Hello, got {other:?}"),
-    };
+    let (protocol_version, peer_device_name, nonce_c, peer_mac, remote_peers) =
+        match recv_control(&mut recv).await? {
+            ControlMsg::Hello {
+                protocol_version,
+                device_name,
+                nonce,
+                auth_mac,
+                known_peers,
+            } => (protocol_version, device_name, nonce, auth_mac, known_peers),
+            other => bail!("Expected Hello, got {other:?}"),
+        };
 
     if protocol_version != 1 {
         let _ = send_control(
@@ -548,12 +765,13 @@ async fn handle_incoming_connection(incoming: iroh::endpoint::Incoming, ctx: &No
     let _lock = ctx.sync_lock.lock().await;
     let mut local_state = ctx.reconcile_and_load_state().await?;
 
-    let remote_entries = match recv_control(&mut recv).await? {
+    let mut remote_entries = match recv_control(&mut recv).await? {
         ControlMsg::Manifest { entries } => entries,
         other => bail!("Expected Manifest, got {other:?}"),
     };
     let remote_state = SyncState {
-        entries: remote_entries,
+        entries: remote_entries.clone(),
+        last_synced_hashes: BTreeMap::new(),
     };
 
     send_control(
@@ -564,8 +782,12 @@ async fn handle_incoming_connection(incoming: iroh::endpoint::Incoming, ctx: &No
     )
     .await?;
 
-    serve_pull_phase(ctx, &mut send, &mut recv, &local_state).await?;
+    serve_pull_phase(ctx, &mut send, &mut recv, &local_state, &mut remote_entries).await?;
     let changed = apply_pull_phase(ctx, &mut send, &mut recv, &mut local_state, &remote_state).await?;
+
+    let conn_kind = classify_connection_kind(&conn);
+    ctx.record_peer_snapshot(&remote_id_str, &peer_device_name, &conn_kind, remote_entries)
+        .await;
 
     let _ = send.finish();
     let _ = tokio::time::timeout(Duration::from_secs(2), recv.read_to_end(16)).await;
@@ -577,7 +799,7 @@ mod tests {
     use super::*;
     use crate::auth::{AuthMode, derive_host_secret_key, generate_sync_key, normalize_key};
     use crate::config::Role;
-    use crate::state::{TRASH_DIR_NAME, now_unix_ms};
+    use crate::state::TRASH_DIR_NAME;
 
     fn test_ctx(dir: PathBuf, key: &str, role: Role, self_id: String) -> Arc<NodeCtx> {
         let norm = normalize_key(key).unwrap();
@@ -595,6 +817,7 @@ mod tests {
         std::fs::create_dir_all(&cfg.sync_dir).unwrap();
         let state_path = dir.join("state.json");
         let peers_path = dir.join("peers.json");
+        let snapshots_path = dir.join("peer_snapshots.json");
         let peer_store = PeerStore::load_from_path(&peers_path, &cfg, &self_id).unwrap();
         Arc::new(NodeCtx {
             cfg,
@@ -602,8 +825,10 @@ mod tests {
             room_auth_key: derive_room_auth_key(&norm),
             state_path,
             peers_path,
+            snapshots_path,
             sync_lock: Mutex::new(()),
             peers: Mutex::new(peer_store),
+            dashboard: None,
             suppress_watch_until: StdMutex::new(None),
         })
     }
@@ -661,7 +886,6 @@ mod tests {
             }
         });
 
-        // 1. Bidirectional sync between A and B.
         run_outgoing_session(&ep_b, ep_a.addr(), ep_a.id(), &ctx_b)
             .await
             .unwrap();
@@ -675,7 +899,6 @@ mod tests {
             b"hello from B"
         );
 
-        // 2. Delete on B -> safe trash on A after next sync.
         tokio::time::sleep(Duration::from_millis(20)).await;
         std::fs::remove_file(ctx_b.cfg.sync_dir.join("from_a.txt")).unwrap();
         run_outgoing_session(&ep_b, ep_a.addr(), ep_a.id(), &ctx_b)
@@ -685,7 +908,6 @@ mod tests {
         assert!(!ctx_a.cfg.sync_dir.join("from_a.txt").exists());
         assert!(ctx_a.cfg.sync_dir.join(TRASH_DIR_NAME).exists());
 
-        // 3. Peer C with wrong key must be rejected.
         let wrong_res = run_outgoing_session(&ep_c, ep_a.addr(), ep_a.id(), &ctx_c).await;
         assert!(wrong_res.is_err());
 

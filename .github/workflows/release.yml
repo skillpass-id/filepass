@@ -19,10 +19,16 @@ jobs:
         include:
           - os: macos-latest
             target: aarch64-apple-darwin
+            ext: tar.gz
           - os: macos-latest
             target: x86_64-apple-darwin
+            ext: tar.gz
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
+            ext: tar.gz
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            ext: zip
 
     steps:
       - name: Checkout repository
@@ -36,7 +42,8 @@ jobs:
       - name: Build release binary
         run: cargo build --release --locked --target ${{ matrix.target }}
 
-      - name: Package archive
+      - name: Package Unix archive
+        if: matrix.ext == 'tar.gz'
         shell: bash
         run: |
           mkdir -p dist
@@ -45,13 +52,23 @@ jobs:
           shasum -a 256 "filepass-${{ matrix.target }}.tar.gz" > "filepass-${{ matrix.target }}.tar.gz.sha256" || \
             sha256sum "filepass-${{ matrix.target }}.tar.gz" > "filepass-${{ matrix.target }}.tar.gz.sha256"
 
+      - name: Package Windows archive
+        if: matrix.ext == 'zip'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/filepass.exe" "dist/filepass.exe"
+          Compress-Archive -Path "dist/filepass.exe" -DestinationPath "filepass-${{ matrix.target }}.zip" -Force
+          $hash = (Get-FileHash "filepass-${{ matrix.target }}.zip" -Algorithm SHA256).Hash.ToLower()
+          "$hash  filepass-${{ matrix.target }}.zip" | Out-File -Encoding ascii "filepass-${{ matrix.target }}.zip.sha256"
+
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:
           name: release-${{ matrix.target }}
           path: |
-            filepass-${{ matrix.target }}.tar.gz
-            filepass-${{ matrix.target }}.tar.gz.sha256
+            filepass-${{ matrix.target }}.${{ matrix.ext }}
+            filepass-${{ matrix.target }}.${{ matrix.ext }}.sha256
 
   release:
     name: Publish GitHub Release
@@ -74,4 +91,5 @@ jobs:
           generate_release_notes: true
           files: |
             artifacts/*.tar.gz
+            artifacts/*.zip
             artifacts/checksums.txt

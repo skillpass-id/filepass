@@ -1,14 +1,22 @@
+#![cfg_attr(
+    all(target_os = "windows", not(debug_assertions)),
+    windows_subsystem = "windows"
+)]
+
 mod auth;
 mod autostart;
 mod config;
 mod engine;
+mod places;
 mod protocol;
 mod state;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 mod tray;
+mod ui;
 
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -16,15 +24,17 @@ use tokio::sync::{mpsc, watch};
 
 use crate::auth::{derive_host_endpoint_id, format_key, generate_sync_key, normalize_key};
 use crate::config::{
-    Config, PeerStore, Role, default_device_name, default_sync_dir, env_file_path,
+    Config, PeerStore, Role, dashboard_url_file_path, default_device_name, default_sync_dir,
+    env_file_path,
 };
-use crate::engine::{EngineCommand, EngineStatus, run_engine};
+use crate::engine::{DashboardHandle, EngineCommand, EngineStatus, run_engine};
+use crate::places::{open_url, pin_sync_folder};
 
 #[derive(Parser)]
 #[command(
     name = "filepass",
     version,
-    about = "Titkosított peer-to-peer fájlszinkronizáló interneten keresztül (.env kulccsal)"
+    about = "Titkosított peer-to-peer fájlszinkronizáló LAN-on és interneten keresztül (.env kulccsal)"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -51,7 +61,11 @@ enum Commands {
     Key,
     /// Állapot, végpont-azonosító és ismert gépek listázása
     Status,
-    /// Automatikus indulás telepítése bejelentkezéskor (macOS LaunchAgent / Linux systemd)
+    /// A szinkronizált mappa kitűzése a Finder / Intéző / Fájlkezelő kedvencei közé
+    PinFolder,
+    /// A futó FilePass helyi webes állapotfelületének megnyitása
+    Ui,
+    /// Automatikus indulás telepítése bejelentkezéskor
     InstallAutostart,
     /// Automatikus indulás eltávolítása
     UninstallAutostart,
@@ -79,12 +93,16 @@ fn ensure_or_auto_init() -> Result<(Config, bool)> {
     let saved = cfg.save_env()?;
     std::fs::create_dir_all(&cfg.sync_dir)?;
     let loaded = Config::load()?;
-    println!("Új FilePass kulcs generálva és mentve ({}): {}", saved.display(), loaded.key);
+    println!(
+        "Új FilePass kulcs generálva és mentve ({}): {}",
+        saved.display(),
+        loaded.key
+    );
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     {
         tray::copy_to_clipboard(&loaded.key);
-        tray::notify_macos(
+        tray::notify_os(
             "FilePass elindult",
             &format!("Új kulcs generálva (vágólapra másolva): {}", loaded.key),
         );
@@ -126,13 +144,13 @@ fn run_init(key_arg: Option<String>, dir_arg: Option<PathBuf>, auto: bool) -> Re
     let normalized_key = normalize_key(&key)?;
     let cfg = Config {
         key: format_key(&normalized_key),
-        normalized_key,
+        normalized_key: normalized_key.clone(),
         role,
         sync_dir,
         device_name: default_device_name(),
         sync_interval_secs: 15,
         auth_mode: auth::AuthMode::PreSharedKey {
-            key: format_key(&normalize_key(&key)?),
+            key: format_key(&normalized_key),
         },
     };
     let saved_path = cfg.save_env()?;
@@ -170,7 +188,25 @@ fn print_status() -> Result<()> {
     for p in peers.peers {
         println!("    - {p}");
     }
+    if let Ok(url_file) = dashboard_url_file_path()
+        && let Ok(url) = std::fs::read_to_string(url_file)
+    {
+        println!("  Helyi UI       : {}", url.trim());
+    }
     Ok(())
+}
+
+fn open_running_ui() -> Result<()> {
+    let url_file = dashboard_url_file_path()?;
+    if let Ok(url) = std::fs::read_to_string(&url_file) {
+        let trimmed = url.trim();
+        if !trimmed.is_empty() {
+            println!("Felület megnyitása: {trimmed}");
+            open_url(trimmed);
+            return Ok(());
+        }
+    }
+    anyhow::bail!("A FilePass háttérfolyamat jelenleg nem fut. Indítsd el a `filepass` paranccsal!");
 }
 
 fn run_headless(cfg: Config) -> Result<()> {
@@ -179,7 +215,7 @@ fn run_headless(cfg: Config) -> Result<()> {
         .build()?;
     rt.block_on(async move {
         let (cmd_tx, cmd_rx) = mpsc::channel(16);
-        let (status_tx, _status_rx) = watch::channel(EngineStatus {
+        let (status_tx, status_rx) = watch::channel(EngineStatus {
             endpoint_id: String::new(),
             connected_peers: 0,
             known_peers: 0,
@@ -187,6 +223,11 @@ fn run_headless(cfg: Config) -> Result<()> {
             paused: false,
             state_label: "Indítás…".to_string(),
         });
+
+        let dashboard = Arc::new(DashboardHandle::new(cfg.clone(), status_rx, cmd_tx.clone()));
+        if let Ok(ui_info) = ui::start_ui_server(Arc::clone(&dashboard)).await {
+            println!("FilePass webes felület: {}", ui_info.url);
+        }
 
         let ctrl_c_tx = cmd_tx.clone();
         tokio::spawn(async move {
@@ -199,12 +240,16 @@ fn run_headless(cfg: Config) -> Result<()> {
             cfg.key,
             cfg.sync_dir.display()
         );
-        run_engine(cfg, cmd_rx, status_tx).await
+        let res = run_engine(cfg, cmd_rx, status_tx, Some(dashboard)).await;
+        if let Ok(p) = dashboard_url_file_path() {
+            let _ = std::fs::remove_file(p);
+        }
+        res
     })
 }
 
 fn run_default_mode(cfg: Config) -> Result<()> {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     {
         let (cmd_tx, cmd_rx) = mpsc::channel(16);
         let (status_tx, status_rx) = watch::channel(EngineStatus {
@@ -216,30 +261,56 @@ fn run_default_mode(cfg: Config) -> Result<()> {
             state_label: "Indítás…".to_string(),
         });
 
+        let dashboard = Arc::new(DashboardHandle::new(
+            cfg.clone(),
+            status_rx.clone(),
+            cmd_tx.clone(),
+        ));
         let engine_cfg = cfg.clone();
+        let engine_dash = Arc::clone(&dashboard);
+        let (ui_url_tx, ui_url_rx) = std::sync::mpsc::channel();
+
         let engine_handle = std::thread::spawn(move || {
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()
                 .expect("tokio runtime");
-            if let Err(e) = rt.block_on(run_engine(engine_cfg, cmd_rx, status_tx)) {
-                eprintln!("[engine] Stopped with error: {e:#}");
-            }
+            rt.block_on(async move {
+                let ui_url = match ui::start_ui_server(Arc::clone(&engine_dash)).await {
+                    Ok(info) => info.url,
+                    Err(_) => String::new(),
+                };
+                let _ = ui_url_tx.send(ui_url);
+                if let Err(e) = run_engine(engine_cfg, cmd_rx, status_tx, Some(engine_dash)).await {
+                    eprintln!("[engine] Stopped with error: {e:#}");
+                }
+                if let Ok(p) = dashboard_url_file_path() {
+                    let _ = std::fs::remove_file(p);
+                }
+            });
         });
 
-        let restart = tray::run_tray_loop(cfg, cmd_tx, status_rx)?;
+        let ui_url = ui_url_rx.recv().unwrap_or_default();
+        let restart = tray::run_tray_loop(cfg, ui_url, cmd_tx, status_rx)?;
         let _ = engine_handle.join();
 
         if restart {
-            use std::os::unix::process::CommandExt;
             let exe = std::env::current_exe()?;
-            let err = std::process::Command::new(exe).exec();
-            return Err(err.into());
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::CommandExt;
+                let err = std::process::Command::new(exe).exec();
+                return Err(err.into());
+            }
+            #[cfg(windows)]
+            {
+                let _ = std::process::Command::new(exe).spawn()?;
+            }
         }
         Ok(())
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         run_headless(cfg)
     }
@@ -264,6 +335,11 @@ fn main() -> Result<()> {
             Ok(())
         }
         Some(Commands::Status) => print_status(),
+        Some(Commands::PinFolder) => {
+            let cfg = Config::load()?;
+            pin_sync_folder(&cfg.sync_dir)
+        }
+        Some(Commands::Ui) => open_running_ui(),
         Some(Commands::InstallAutostart) => autostart::install_autostart(),
         Some(Commands::UninstallAutostart) => autostart::uninstall_autostart(),
     }

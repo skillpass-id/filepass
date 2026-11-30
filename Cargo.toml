@@ -1,9 +1,10 @@
 [package]
 name = "filepass"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
-description = "Encrypted peer-to-peer file synchronization over the internet with macOS menu bar icon"
+description = "Encrypted peer-to-peer file synchronization over LAN and the internet"
 license = "MIT"
+build = "build.rs"
 
 [dependencies]
 anyhow = "1"
@@ -11,6 +12,7 @@ chrono = "0.4"
 clap = { version = "4", features = ["derive"] }
 hex = "0.4"
 iroh = "1"
+iroh-mdns-address-lookup = "0.6"
 notify = "8"
 rand = "0.9"
 serde = { version = "1", features = ["derive"] }
@@ -19,10 +21,13 @@ sha2 = "0.10"
 tokio = { version = "1", features = ["full"] }
 walkdir = "2"
 
-[target.'cfg(target_os = "macos")'.dependencies]
+[target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
 image = { version = "0.25", default-features = false, features = ["png"] }
 tray-icon = "0.21"
 winit = "0.30"
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
 
 [profile.release]
 opt-level = "z"

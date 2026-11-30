@@ -11,9 +11,18 @@ ARCH="$(uname -m)"
 case "${OS}" in
   Darwin)
     OS_TARGET="apple-darwin"
+    EXT="tar.gz"
+    BIN_NAME="filepass"
     ;;
   Linux)
     OS_TARGET="unknown-linux-gnu"
+    EXT="tar.gz"
+    BIN_NAME="filepass"
+    ;;
+  MINGW*|MSYS*|CYGWIN*)
+    OS_TARGET="pc-windows-msvc"
+    EXT="zip"
+    BIN_NAME="filepass.exe"
     ;;
   *)
     echo "Nem támogatott operációs rendszer: ${OS}" >&2
@@ -34,13 +43,17 @@ case "${ARCH}" in
     ;;
 esac
 
-if [ "${OS}" = "Linux" ] && [ "${ARCH_TARGET}" != "x86_64" ]; then
+if [ "${OS_TARGET}" = "unknown-linux-gnu" ] && [ "${ARCH_TARGET}" != "x86_64" ]; then
   echo "Jelenleg Linuxra csak x86_64 előfordított bináris érhető el." >&2
   exit 1
 fi
 
+if [ "${OS_TARGET}" = "pc-windows-msvc" ]; then
+  ARCH_TARGET="x86_64"
+fi
+
 TARGET="${ARCH_TARGET}-${OS_TARGET}"
-ARCHIVE="filepass-${TARGET}.tar.gz"
+ARCHIVE="filepass-${TARGET}.${EXT}"
 URL="https://github.com/${REPO}/releases/latest/download/${ARCHIVE}"
 
 TMP_DIR="$(mktemp -d)"
@@ -53,11 +66,20 @@ echo ">>> FilePass letöltése (${TARGET})..."
 curl -fsSL "${URL}" -o "${TMP_DIR}/${ARCHIVE}"
 
 mkdir -p "${BIN_DIR}"
-tar -xzf "${TMP_DIR}/${ARCHIVE}" -C "${TMP_DIR}"
-install -m 755 "${TMP_DIR}/filepass" "${BIN_DIR}/filepass"
+if [ "${EXT}" = "zip" ]; then
+  if command -v unzip >/dev/null 2>&1; then
+    unzip -q "${TMP_DIR}/${ARCHIVE}" -d "${TMP_DIR}"
+  else
+    powershell.exe -NoProfile -Command "Expand-Archive -Path '${TMP_DIR}/${ARCHIVE}' -DestinationPath '${TMP_DIR}' -Force"
+  fi
+  cp "${TMP_DIR}/${BIN_NAME}" "${BIN_DIR}/${BIN_NAME}"
+else
+  tar -xzf "${TMP_DIR}/${ARCHIVE}" -C "${TMP_DIR}"
+  install -m 755 "${TMP_DIR}/${BIN_NAME}" "${BIN_DIR}/${BIN_NAME}"
+fi
 
 if [ "${OS}" = "Darwin" ] && command -v xattr >/dev/null 2>&1; then
-  xattr -d com.apple.quarantine "${BIN_DIR}/filepass" 2>/dev/null || true
+  xattr -d com.apple.quarantine "${BIN_DIR}/${BIN_NAME}" 2>/dev/null || true
 fi
 
 # Ensure ~/.local/bin is in PATH for future shells
@@ -66,7 +88,7 @@ case ":${PATH}:" in
   *)
     EXPORT_LINE='export PATH="$HOME/.local/bin:$PATH"'
     for RC_FILE in "${HOME}/.zshrc" "${HOME}/.bashrc"; do
-      if [ -f "${RC_FILE}" ] || [ "${RC_FILE}" = "${HOME}/.zshrc" -a "${OS}" = "Darwin" ]; then
+      if [ -f "${RC_FILE}" ] || { [ "${RC_FILE}" = "${HOME}/.zshrc" ] && [ "${OS}" = "Darwin" ]; }; then
         if ! grep -qs '\.local/bin' "${RC_FILE}" 2>/dev/null; then
           printf '\n%s\n' "${EXPORT_LINE}" >> "${RC_FILE}"
         fi
@@ -77,18 +99,21 @@ esac
 
 if [ ! -f "${CONFIG_DIR}/.env" ]; then
   if [ -r /dev/tty ] && [ -w /dev/tty ]; then
-    "${BIN_DIR}/filepass" init < /dev/tty > /dev/tty 2>&1
+    "${BIN_DIR}/${BIN_NAME}" init < /dev/tty > /dev/tty 2>&1
   else
-    "${BIN_DIR}/filepass" init --auto
+    "${BIN_DIR}/${BIN_NAME}" init --auto
   fi
 else
   echo ">>> Meglévő konfiguráció megtartva: ${CONFIG_DIR}/.env"
 fi
 
-echo ">>> Háttérben futó automatikus indítás beállítása..."
-"${BIN_DIR}/filepass" install-autostart
+echo ">>> Szinkron mappa kitűzése a fájlkezelőbe..."
+"${BIN_DIR}/${BIN_NAME}" pin-folder || true
 
-CURRENT_KEY="$("${BIN_DIR}/filepass" key 2>/dev/null || true)"
+echo ">>> Háttérben futó automatikus indítás beállítása..."
+"${BIN_DIR}/${BIN_NAME}" install-autostart
+
+CURRENT_KEY="$("${BIN_DIR}/${BIN_NAME}" key 2>/dev/null || true)"
 echo ""
 echo "=================================================="
 echo " FilePass sikeresen telepítve és elindítva!"
@@ -99,6 +124,8 @@ fi
 echo " Szinkron mappa  : ${HOME}/FilePass"
 echo " Konfiguráció    : ${CONFIG_DIR}/.env"
 echo ""
-echo " További gépre telepítés ugyanazzal a mappával:"
+echo " További Mac / Linux gépre telepítés:"
 echo "   curl -fsSL https://raw.githubusercontent.com/${REPO}/main/install.sh | sh"
+echo " További Windows gépre telepítés (PowerShell):"
+echo "   irm https://raw.githubusercontent.com/${REPO}/main/install.ps1 | iex"
 echo "=================================================="

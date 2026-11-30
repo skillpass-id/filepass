@@ -1,59 +1,47 @@
 # FilePass
 
-Titkosított, peer-to-peer fájlszinkronizáló **interneten keresztül**, egyetlen `.env` szinkronizációs kulccsal, Rustban írva.
+Titkosított, peer-to-peer fájlszinkronizáló **helyi hálózaton (LAN mDNS) és interneten keresztül**, egyetlen `.env` szinkronizációs kulccsal, Rustban írva.
 
-## Főbb jellemzők
+## Főbb jellemzők (`v0.2.0`)
 
-- **Működik az interneten keresztül (NAT mögül is):** A [iroh](https://www.iroh.computer/) QUIC P2P hálózati rétegre épül (automatikus NAT hole-punching, titkosított végpontok és relay fallback, nyilvános kulcsú azonosítás).
-- **Végponttól végpontig titkosított és kulccsal zárt:** A `.env` fájlban lévő `FILEPASS_KEY` nélkül egyetlen idegen gép sem tud csatlakozni (kölcsönös MAC + QUIC TLS hitelesítés).
-- **Több gép szinkronizálása:** Az első gép generál egy kulcsot (`FP-XXXX-XXXX-XXXX-XXXX-XXXX`), a többi gépen pedig elég ugyanezt a kulcsot megadni — minden gép `~/FilePass` mappája folyamatosan azonos marad.
-- **Teljes tükör-szinkron biztonságos kukával:** A létrehozás, módosítás és törlés is szinkronizálódik, de a más gépről érkező törlések végleges törlés helyett a `~/FilePass/.filepass-trash/` mappába kerülnek.
-- **Minimális erőforrás-igény:** Eseményvezérelt fájlfigyelő + cache-elt SHA-256 állapot (`state.json`) + 256 KiB-os streamelt átvitel.
-- **macOS felső menüsáv ikon + automatikus indulás:** A SkillPass.ID logójával fut a felső menüsávban Dock ikon nélkül (`LaunchAgent`), Linuxon pedig `systemd --user` szolgáltatásként.
-- **Előfordított bináris telepítő:** Nem kell Rust fordító a cél gépeken.
+- **Helyi hálózat (LAN) + Internetes P2P:** Ha két gép ugyanazon a Wi-Fi-n / routeren van, mDNS segítségével internet nélkül is megtalálják egymást és közvetlenül a helyi hálózaton küldik az adatot; távolról pedig QUIC hole-punching + titkosított relay biztosítja az elérést.
+- **Monokróm felső/alsó tálca ikon + színes mappa-ikon:**
+  - macOS-en natív Template ikon (automatikusan fehér sötét menüsávon, fekete világoson) Dock ikon nélkül.
+  - Windowson a tálca témájához alkalmazkodó fehér/fekete monokróm ikon + beágyazott `.ico` (`SuperSkiller.com ZRt.`).
+- **Beépített állapot- és társgép-felület (`Állapot és gépek megnyitása`):**
+  - Csatlakoztatott / ismert gépek listája és útvonaltípusa (`⚡ LAN`, `🌐 Internet P2P`, `🔁 Relay`).
+  - Fájlonkénti szinkron-állapot (`✅ Mindenhol szinkronizálva`, `🔄 Részben`).
+  - Biztonságos kuka (`.filepass-trash`) tartalma és 1 kattintásos visszaállítás.
+- **Ütközésvédelem és `.filepassignore`:** Párhuzamos offline szerkesztésnél `(ütközés - GépNeve ...)` másolatot készít adatvesztés nélkül, és automatikusan kizárja az átmeneti fájlokat (`~$*`, `.DS_Store`, stb.).
+- **Mappa kitűzése a fájlkezelőbe:** macOS Finder mappa-ikon + oldalsáv, Windows Gyors elérés (`Quick Access`), Linux GTK könyvjelzők.
 
-## Gyors telepítés (minden gépen)
+## Gyors telepítés (fordítás nélkül)
 
+### macOS és Linux (vagy Windows Git Bash)
 ```sh
 curl -fsSL https://raw.githubusercontent.com/skillpass-id/filepass/main/install.sh | sh
 ```
 
-A telepítő letölti az aktuális előfordított binárist a GitHub Releases-ből, megkérdezi, hogy:
-1. **Új kulcs generálása (első gép)** – legenerál egy `FP-...` kulcsot,
-2. **Meglévő kulcs megadása (további gépek)** – bekéri az első gép kulcsát,
+### Windows (PowerShell)
+```powershell
+irm https://raw.githubusercontent.com/skillpass-id/filepass/main/install.ps1 | iex
+```
 
-majd beállítja a háttérben történő automatikus indulást és elindítja a programot.
+1. Az **első gépen** válaszd az `1) Új kulcs generálása` opciót (`FP-XXXX-...`).
+2. A **többi gépen** válaszd a `2) Meglévő kulcs megadása` opciót és írd be ugyanazt a kulcsot.
+3. Minden gép `~/FilePass` mappája folyamatosan szinkronizálva marad a háttérben, és minden bejelentkezéskor automatikusan elindul.
 
-## Használat és parancsok
+## Parancssori használat
 
 ```sh
-filepass                    # Indítás (macOS menüsáv ikon + háttér szinkron; Linux daemon)
-filepass daemon             # Headless háttérszolgáltatás indítása
+filepass                    # Indítás (macOS / Windows tálca ikon + UI + háttér szinkron)
+filepass daemon             # Headless háttérszolgáltatás
 filepass init               # Interaktív kulcsbeállító varázsló
-filepass init --key FP-...  # Csatlakozás meglévő kulccsal parancssorból
+filepass init --key FP-...  # Csatlakozás meglévő kulccsal
 filepass key                # Aktuális kulcs kiírása
-filepass status             # Végpont ID, mappa és ismert társgépek listázása
+filepass status             # Végpont ID, társgépek és helyi UI link
+filepass ui                 # Állapotfelület megnyitása böngészőben
+filepass pin-folder         # Mappa kitűzése a Kedvencek / Gyors elérés közé
 filepass install-autostart  # Automatikus indulás engedélyezése
 filepass uninstall-autostart
 ```
-
-## Konfiguráció (`.env`)
-
-Alapértelmezett helye: `~/.config/filepass/.env` (minta: [`.env.example`](.env.example)):
-
-```dotenv
-FILEPASS_KEY=FP-XXXX-XXXX-XXXX-XXXX-XXXX
-FILEPASS_ROLE=host
-FILEPASS_SYNC_DIR=~/FilePass
-FILEPASS_DEVICE_NAME=my-mac
-FILEPASS_SYNC_INTERVAL_SECS=15
-FILEPASS_AUTH_MODE=psk
-
-# Jövőbeli SkillPass.ID OAuth bejelentkezéshez előkészítve:
-# SKILLPASS_ISSUER=https://skillpass.id
-# SKILLPASS_CLIENT_ID=
-```
-
-## Jövőbeli fejlesztés: SkillPass.ID Auth
-
-Az `auth` modul és a `.env` struktúra már előkészíti a későbbi `https://skillpass.id` OAuth/OIDC integrációt, amellyel a gépek manuális kulcsmásolás nélkül, SkillPass.ID fiókon keresztül is összekapcsolhatók lesznek.

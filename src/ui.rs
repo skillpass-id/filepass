@@ -1,0 +1,346 @@
+use std::sync::Arc;
+
+use anyhow::Result;
+use rand::RngCore;
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+
+use crate::config::dashboard_url_file_path;
+use crate::engine::{DashboardHandle, EngineCommand, EngineStatus};
+use crate::places::open_in_file_manager;
+use crate::state::{EntryState, TrashItem, list_trash_items, restore_from_trash};
+
+const DASHBOARD_HTML: &str = include_str!("dashboard.html");
+const FAVICON_SVG: &str = include_str!("../assets/favicon.svg");
+
+#[derive(Debug, Clone)]
+pub struct UiServerInfo {
+    pub url: String,
+    pub port: u16,
+    pub token: String,
+}
+
+#[derive(Serialize)]
+struct PeerDto {
+    endpoint_id: String,
+    short_id: String,
+    device_name: String,
+    online: bool,
+    connection_kind: String,
+    last_seen_ms: u64,
+    file_count: usize,
+}
+
+#[derive(Serialize)]
+struct FileDto {
+    path: String,
+    size: u64,
+    updated_at_ms: u64,
+    synced_peers: usize,
+    total_peers: usize,
+    missing_peers: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct DashboardDto {
+    status: EngineStatus,
+    key: String,
+    device_name: String,
+    sync_dir: String,
+    peers: Vec<PeerDto>,
+    files: Vec<FileDto>,
+    trash: Vec<TrashItem>,
+}
+
+#[derive(Deserialize)]
+struct RestoreReq {
+    stamp: String,
+    rel_path: String,
+}
+
+pub async fn start_ui_server(dashboard: Arc<DashboardHandle>) -> Result<UiServerInfo> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let mut tok_bytes = [0u8; 16];
+    rand::rng().fill_bytes(&mut tok_bytes);
+    let token = hex::encode(tok_bytes);
+    let url = format!("http://127.0.0.1:{port}/?token={token}");
+
+    if let Ok(path) = dashboard_url_file_path() {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(&path, &url);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        }
+    }
+
+    let expected_token = token.clone();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let dash = Arc::clone(&dashboard);
+            let tok = expected_token.clone();
+            tokio::spawn(async move {
+                let _ = handle_http(stream, dash, &tok).await;
+            });
+        }
+    });
+
+    Ok(UiServerInfo { url, port, token })
+}
+
+async fn handle_http(
+    mut stream: TcpStream,
+    dash: Arc<DashboardHandle>,
+    expected_token: &str,
+) -> Result<()> {
+    let mut buf = vec![0u8; 16 * 1024];
+    let mut total = 0usize;
+    let header_end;
+    loop {
+        let n = stream.read(&mut buf[total..]).await?;
+        if n == 0 {
+            return Ok(());
+        }
+        total += n;
+        if let Some(pos) = buf[..total].windows(4).position(|w| w == b"\r\n\r\n") {
+            header_end = pos + 4;
+            break;
+        }
+        if total >= buf.len() {
+            write_resp(&mut stream, "400 Bad Request", "text/plain", b"Header too large").await?;
+            return Ok(());
+        }
+    }
+
+    let head = String::from_utf8_lossy(&buf[..header_end]);
+    let mut lines = head.lines();
+    let req_line = lines.next().unwrap_or("");
+    let mut parts = req_line.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let full_target = parts.next().unwrap_or("/");
+
+    let (path, query) = full_target.split_once('?').unwrap_or((full_target, ""));
+    let mut header_token: Option<&str> = None;
+    let mut content_length: usize = 0;
+
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.eq_ignore_ascii_case("x-filepass-token") {
+                header_token = Some(v.trim());
+            } else if k.eq_ignore_ascii_case("content-length") {
+                content_length = v.trim().parse().unwrap_or(0).min(64 * 1024);
+            }
+        }
+    }
+
+    let query_token = query
+        .split('&')
+        .filter_map(|kv| kv.split_once('='))
+        .find(|(k, _)| *k == "token")
+        .map(|(_, v)| v);
+
+    let provided_token = header_token.or(query_token).unwrap_or("");
+    if provided_token != expected_token {
+        write_resp(&mut stream, "401 Unauthorized", "text/plain; charset=utf-8", b"Unauthorized").await?;
+        return Ok(());
+    }
+
+    let mut body = buf[header_end..total].to_vec();
+    while body.len() < content_length {
+        let mut extra = vec![0u8; content_length - body.len()];
+        let n = stream.read(&mut extra).await?;
+        if n == 0 {
+            break;
+        }
+        body.extend_from_slice(&extra[..n]);
+    }
+
+    match (method, path) {
+        ("GET", "/") => {
+            let html = DASHBOARD_HTML.replace("{{FAVICON_SVG}}", FAVICON_SVG);
+            write_resp(&mut stream, "200 OK", "text/html; charset=utf-8", html.as_bytes()).await?;
+        }
+        ("GET", "/api/dashboard") => {
+            let dto = build_dashboard_dto(&dash).await;
+            let json = serde_json::to_vec(&dto)?;
+            write_resp(&mut stream, "200 OK", "application/json; charset=utf-8", &json).await?;
+        }
+        ("POST", "/api/sync-now") => {
+            let _ = dash.cmd_tx.try_send(EngineCommand::SyncNow);
+            write_resp(&mut stream, "200 OK", "application/json", b"{\"ok\":true}").await?;
+        }
+        ("POST", "/api/toggle-pause") => {
+            let _ = dash.cmd_tx.try_send(EngineCommand::TogglePause);
+            write_resp(&mut stream, "200 OK", "application/json", b"{\"ok\":true}").await?;
+        }
+        ("POST", "/api/open-folder") => {
+            open_in_file_manager(&dash.cfg.sync_dir);
+            write_resp(&mut stream, "200 OK", "application/json", b"{\"ok\":true}").await?;
+        }
+        ("POST", "/api/trash/restore") => {
+            let req: RestoreReq = serde_json::from_slice(&body)?;
+            restore_from_trash(&dash.cfg.sync_dir, &req.stamp, &req.rel_path)?;
+            let _ = dash.cmd_tx.try_send(EngineCommand::SyncNow);
+            write_resp(&mut stream, "200 OK", "application/json", b"{\"ok\":true}").await?;
+        }
+        _ => {
+            write_resp(&mut stream, "404 Not Found", "text/plain", b"Not Found").await?;
+        }
+    }
+
+    Ok(())
+}
+
+async fn build_dashboard_dto(dash: &DashboardHandle) -> DashboardDto {
+    let status = dash.status.borrow().clone();
+    let local = dash.local_state.read().await.clone();
+    let snaps = dash.peer_snapshots.read().await.clone();
+
+    let peers: Vec<PeerDto> = snaps
+        .values()
+        .map(|s| {
+            let file_count = s
+                .manifest
+                .values()
+                .filter(|e| matches!(e, EntryState::Present { .. }))
+                .count();
+            let short = &s.endpoint_id[..8.min(s.endpoint_id.len())];
+            PeerDto {
+                endpoint_id: s.endpoint_id.clone(),
+                short_id: format!("{short}…"),
+                device_name: s.device_name.clone(),
+                online: s.online,
+                connection_kind: s.connection_kind.clone(),
+                last_seen_ms: s.last_seen_ms,
+                file_count,
+            }
+        })
+        .collect();
+
+    let total_peers = snaps.len();
+    let mut files = Vec::new();
+    for (path, entry) in &local.entries {
+        if let EntryState::Present {
+            size,
+            updated_at_ms,
+            sha256,
+            ..
+        } = entry
+        {
+            let mut synced_peers = 0usize;
+            let mut missing_peers = Vec::new();
+            for peer in snaps.values() {
+                let has_match = matches!(
+                    peer.manifest.get(path),
+                    Some(EntryState::Present { sha256: p_hash, .. }) if p_hash == sha256
+                );
+                if has_match {
+                    synced_peers += 1;
+                } else {
+                    missing_peers.push(peer.device_name.clone());
+                }
+            }
+            files.push(FileDto {
+                path: path.clone(),
+                size: *size,
+                updated_at_ms: *updated_at_ms,
+                synced_peers,
+                total_peers,
+                missing_peers,
+            });
+        }
+    }
+
+    let trash = list_trash_items(&dash.cfg.sync_dir).unwrap_or_default();
+
+    DashboardDto {
+        status,
+        key: dash.cfg.key.clone(),
+        device_name: dash.cfg.device_name.clone(),
+        sync_dir: dash.cfg.sync_dir.display().to_string(),
+        peers,
+        files,
+        trash,
+    }
+}
+
+async fn write_resp(
+    stream: &mut TcpStream,
+    status: &str,
+    content_type: &str,
+    body: &[u8],
+) -> Result<()> {
+    let header = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(header.as_bytes()).await?;
+    stream.write_all(body).await?;
+    stream.flush().await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth::{AuthMode, generate_sync_key, normalize_key};
+    use crate::config::{Config, Role};
+    use tokio::sync::{mpsc, watch};
+
+    #[tokio::test]
+    async fn ui_server_requires_token_and_serves_dashboard() {
+        let dir = std::env::temp_dir().join(format!("filepass_ui_{}", crate::state::now_unix_ms()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let key = generate_sync_key();
+        let norm = normalize_key(&key).unwrap();
+        let cfg = Config {
+            key: key.clone(),
+            normalized_key: norm,
+            role: Role::Host,
+            sync_dir: dir.clone(),
+            device_name: "ui-test".into(),
+            sync_interval_secs: 15,
+            auth_mode: AuthMode::PreSharedKey { key },
+        };
+        let (cmd_tx, _cmd_rx) = mpsc::channel(4);
+        let (_st_tx, st_rx) = watch::channel(EngineStatus {
+            endpoint_id: "abc".into(),
+            connected_peers: 0,
+            known_peers: 0,
+            last_sync: None,
+            paused: false,
+            state_label: "Online".into(),
+        });
+        let dash = Arc::new(DashboardHandle::new(cfg, st_rx, cmd_tx));
+        let info = start_ui_server(dash).await.unwrap();
+
+        // Unauthorized request -> 401
+        let mut s1 = TcpStream::connect(("127.0.0.1", info.port)).await.unwrap();
+        s1.write_all(b"GET /api/dashboard HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .await
+            .unwrap();
+        let mut out1 = Vec::new();
+        s1.read_to_end(&mut out1).await.unwrap();
+        assert!(String::from_utf8_lossy(&out1).starts_with("HTTP/1.1 401"));
+
+        // Authorized request -> 200 JSON
+        let mut s2 = TcpStream::connect(("127.0.0.1", info.port)).await.unwrap();
+        let req = format!(
+            "GET /api/dashboard?token={} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+            info.token
+        );
+        s2.write_all(req.as_bytes()).await.unwrap();
+        let mut out2 = Vec::new();
+        s2.read_to_end(&mut out2).await.unwrap();
+        let resp2 = String::from_utf8_lossy(&out2);
+        assert!(resp2.starts_with("HTTP/1.1 200"));
+        assert!(resp2.contains("ui-test"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

@@ -4,6 +4,7 @@ use std::process::Command;
 
 use anyhow::{Context, Result};
 
+#[cfg(target_os = "macos")]
 const MACOS_LABEL: &str = "id.skillpass.filepass";
 
 fn current_binary_path() -> Result<PathBuf> {
@@ -29,6 +30,16 @@ fn macos_uid() -> String {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "501".to_string())
+}
+
+#[cfg(target_os = "windows")]
+fn windows_vbs_path() -> Result<PathBuf> {
+    let base = std::env::var("LOCALAPPDATA")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .context("Missing LOCALAPPDATA / USERPROFILE")?;
+    Ok(PathBuf::from(base)
+        .join("FilePass")
+        .join("launch-filepass.vbs"))
 }
 
 pub fn install_autostart() -> Result<()> {
@@ -101,6 +112,43 @@ pub fn install_autostart() -> Result<()> {
         Ok(())
     }
 
+    #[cfg(target_os = "windows")]
+    {
+        let vbs_path = windows_vbs_path()?;
+        if let Some(parent) = vbs_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let exe_str = exe.display().to_string().replace('"', "\"\"");
+        let vbs_content = format!(
+            "CreateObject(\"Wscript.Shell\").Run \"\"\"{exe_str}\"\"\", 0, False\r\n"
+        );
+        fs::write(&vbs_path, vbs_content)?;
+
+        let reg_val = format!("wscript.exe \"{}\"", vbs_path.display());
+        let status = Command::new("reg")
+            .args([
+                "add",
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                "/v",
+                "FilePass",
+                "/t",
+                "REG_SZ",
+                "/d",
+                &reg_val,
+                "/f",
+            ])
+            .status()
+            .context("Failed to write Windows Startup registry entry")?;
+
+        if !status.success() {
+            anyhow::bail!("reg add failed for FilePass autostart");
+        }
+
+        let _ = Command::new("wscript.exe").arg(&vbs_path).spawn();
+        println!("Windows automatikus indítás beállítva és elindítva: {}", vbs_path.display());
+        Ok(())
+    }
+
     #[cfg(target_os = "linux")]
     {
         let home = std::env::var("HOME").context("Missing HOME")?;
@@ -138,10 +186,10 @@ pub fn install_autostart() -> Result<()> {
         Ok(())
     }
 
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
         let _ = exe;
-        anyhow::bail!("Autostart is only implemented on macOS and Linux");
+        anyhow::bail!("Autostart is only implemented on macOS, Windows, and Linux");
     }
 }
 
@@ -158,6 +206,26 @@ pub fn uninstall_autostart() -> Result<()> {
             fs::remove_file(&plist)?;
         }
         println!("macOS automatikus indítás eltávolítva.");
+        Ok(())
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let _ = Command::new("reg")
+            .args([
+                "delete",
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                "/v",
+                "FilePass",
+                "/f",
+            ])
+            .output();
+        if let Ok(vbs) = windows_vbs_path()
+            && vbs.exists()
+        {
+            let _ = fs::remove_file(vbs);
+        }
+        println!("Windows automatikus indítás eltávolítva.");
         Ok(())
     }
 
@@ -182,7 +250,7 @@ pub fn uninstall_autostart() -> Result<()> {
         Ok(())
     }
 
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
         Ok(())
     }

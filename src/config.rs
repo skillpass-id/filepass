@@ -90,6 +90,14 @@ pub fn peers_file_path() -> Result<PathBuf> {
     Ok(config_dir()?.join("peers.json"))
 }
 
+pub fn peer_snapshots_file_path() -> Result<PathBuf> {
+    Ok(config_dir()?.join("peer_snapshots.json"))
+}
+
+pub fn dashboard_url_file_path() -> Result<PathBuf> {
+    Ok(config_dir()?.join("dashboard_url.txt"))
+}
+
 pub fn device_key_path() -> Result<PathBuf> {
     Ok(config_dir()?.join("device.key"))
 }

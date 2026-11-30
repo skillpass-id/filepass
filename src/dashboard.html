@@ -1,0 +1,280 @@
+<!DOCTYPE html>
+<html lang="hu">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>FilePass — Állapot és Társgépek</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --panel: #1e293b;
+      --border: #334155;
+      --text: #f8fafc;
+      --muted: #94a3b8;
+      --ok: #22c55e;
+      --warn: #f59e0b;
+      --accent: #38bdf8;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      padding: 24px;
+      line-height: 1.5;
+    }
+    .container { max-width: 1080px; margin: 0 auto; }
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 18px 22px;
+      margin-bottom: 20px;
+    }
+    .brand { display: flex; align-items: center; gap: 14px; }
+    .brand svg { width: 40px; height: 40px; flex-shrink: 0; }
+    .brand h1 { margin: 0; font-size: 20px; }
+    .sub { color: var(--muted); font-size: 13px; }
+    .actions { display: flex; flex-wrap: wrap; gap: 8px; }
+    button {
+      background: #334155;
+      color: var(--text);
+      border: 1px solid #475569;
+      border-radius: 8px;
+      padding: 8px 13px;
+      font-size: 13px;
+      cursor: pointer;
+      font-weight: 500;
+    }
+    button:hover { background: #475569; }
+    button.primary { background: #0284c7; border-color: #0369a1; }
+    button.primary:hover { background: #0369a1; }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+      gap: 14px;
+      margin-bottom: 20px;
+    }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px;
+    }
+    .card h2 { margin: 0 0 12px; font-size: 15px; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }
+    .peer-card {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 10px 12px;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      margin-bottom: 8px;
+      background: rgba(15, 23, 42, 0.5);
+    }
+    .badge {
+      display: inline-block;
+      padding: 3px 8px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+      background: #334155;
+    }
+    .badge.ok { background: rgba(34, 197, 94, 0.16); color: #4ade80; }
+    .badge.warn { background: rgba(245, 158, 11, 0.16); color: #fbbf24; }
+    .badge.off { background: rgba(148, 163, 184, 0.15); color: #94a3b8; }
+    .toolbar { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 12px; }
+    input[type="search"] {
+      background: #0f172a;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 12px;
+      font-size: 13px;
+      width: 280px;
+      max-width: 100%;
+    }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { text-align: left; padding: 10px 8px; border-bottom: 1px solid var(--border); }
+    th { color: var(--muted); font-weight: 600; }
+    code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 12px;
+      background: rgba(15, 23, 42, 0.7);
+      padding: 2px 6px;
+      border-radius: 6px;
+    }
+    .empty { color: var(--muted); font-size: 13px; padding: 8px 0; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <div class="brand">
+        <div id="logo"></div>
+        <div>
+          <h1>FilePass <span id="statusBadge" class="badge">Betöltés…</span></h1>
+          <div class="sub">
+            Eszköz: <strong id="deviceName">-</strong> · Mappa: <code id="syncDir">-</code> · Kulcs: <code id="syncKey">-</code>
+          </div>
+        </div>
+      </div>
+      <div class="actions">
+        <button onclick="copyKey()">Kulcs másolása</button>
+        <button class="primary" onclick="postAction('/api/sync-now')">Szinkronizálás most</button>
+        <button id="pauseBtn" onclick="postAction('/api/toggle-pause')">Szüneteltetés</button>
+        <button onclick="postAction('/api/open-folder')">Mappa megnyitása</button>
+      </div>
+    </header>
+
+    <div class="card" style="margin-bottom: 20px;">
+      <h2>Csatlakoztatott és ismert társgépek</h2>
+      <div id="peersList" class="empty">Betöltés…</div>
+    </div>
+
+    <div class="card" style="margin-bottom: 20px;">
+      <div class="toolbar">
+        <h2 style="margin: 0;">Fájlok szinkronizálási állapota</h2>
+        <input type="search" id="searchInput" placeholder="Keresés fájlnévre…" oninput="renderFiles()" />
+      </div>
+      <table>
+        <thead>
+          <tr>
+            <th>Fájl</th>
+            <th>Méret</th>
+            <th>Szinkron állapot</th>
+          </tr>
+        </thead>
+        <tbody id="filesBody"></tbody>
+      </table>
+    </div>
+
+    <div class="card">
+      <h2>Biztonságos kuka (<code>.filepass-trash</code>)</h2>
+      <div id="trashList" class="empty">Üres</div>
+    </div>
+  </div>
+
+  <script>
+    const TOKEN = new URLSearchParams(window.location.search).get('token') || '';
+    let latestData = null;
+
+    const LOGO_SVG = `{{FAVICON_SVG}}`;
+    document.getElementById('logo').innerHTML = LOGO_SVG;
+
+    function fmtBytes(b) {
+      if (b < 1024) return b + ' B';
+      if (b < 1048576) return (b / 1024).toFixed(1) + ' KB';
+      if (b < 1073741824) return (b / 1048576).toFixed(1) + ' MB';
+      return (b / 1073741824).toFixed(2) + ' GB';
+    }
+
+    function connBadge(peer) {
+      if (!peer.online) return '<span class="badge off">⚪ Offline</span>';
+      if (peer.connection_kind === 'lan') return '<span class="badge ok">⚡ Helyi hálózat (LAN)</span>';
+      if (peer.connection_kind === 'direct') return '<span class="badge ok">🌐 Internet P2P</span>';
+      return '<span class="badge warn">🔁 Relay</span>';
+    }
+
+    async function postAction(path, body = null) {
+      await fetch(path + '?token=' + encodeURIComponent(TOKEN), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-FilePass-Token': TOKEN },
+        body: body ? JSON.stringify(body) : '{}'
+      });
+      await loadDashboard();
+    }
+
+    async function copyKey() {
+      if (!latestData) return;
+      await navigator.clipboard.writeText(latestData.key);
+      alert('Kulcs kimásolva: ' + latestData.key);
+    }
+
+    function renderFiles() {
+      const q = (document.getElementById('searchInput').value || '').toLowerCase();
+      const tbody = document.getElementById('filesBody');
+      if (!latestData || !latestData.files.length) {
+        tbody.innerHTML = '<tr><td colspan="3" class="empty">Még nincs fájl a szinkronizált mappában.</td></tr>';
+        return;
+      }
+      const filtered = latestData.files.filter(f => f.path.toLowerCase().includes(q));
+      tbody.innerHTML = filtered.map(f => {
+        let badge = '';
+        if (f.total_peers === 0) {
+          badge = '<span class="badge off">📁 Csak ezen a gépen (nincs még társ)</span>';
+        } else if (f.synced_peers === f.total_peers) {
+          badge = `<span class="badge ok">✅ Mindenhol szinkronizálva (${f.synced_peers}/${f.total_peers} társ)</span>`;
+        } else {
+          const miss = f.missing_peers.join(', ');
+          badge = `<span class="badge warn">🔄 Részben (${f.synced_peers}/${f.total_peers}) — vár: ${miss}</span>`;
+        }
+        return `<tr><td><code>${escapeHtml(f.path)}</code></td><td>${fmtBytes(f.size)}</td><td>${badge}</td></tr>`;
+      }).join('');
+    }
+
+    function escapeHtml(s) {
+      return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+    }
+
+    async function loadDashboard() {
+      try {
+        const res = await fetch('/api/dashboard?token=' + encodeURIComponent(TOKEN), {
+          headers: { 'X-FilePass-Token': TOKEN }
+        });
+        if (!res.ok) return;
+        const data = await res.json();
+        latestData = data;
+
+        document.getElementById('deviceName').textContent = data.device_name;
+        document.getElementById('syncDir').textContent = data.sync_dir;
+        document.getElementById('syncKey').textContent = data.key;
+        const sb = document.getElementById('statusBadge');
+        sb.textContent = data.status.state_label;
+        sb.className = 'badge ' + (data.status.paused ? 'warn' : (data.status.connected_peers > 0 ? 'ok' : 'off'));
+        document.getElementById('pauseBtn').textContent = data.status.paused ? 'Folytatás' : 'Szüneteltetés';
+
+        const peersEl = document.getElementById('peersList');
+        if (!data.peers.length) {
+          peersEl.innerHTML = '<div class="empty">Még nem csatlakozott más gép. Telepítsd a másik gépre és add meg a fenti kulcsot!</div>';
+        } else {
+          peersEl.innerHTML = data.peers.map(p => `
+            <div class="peer-card">
+              <div>
+                <strong>${escapeHtml(p.device_name)}</strong>
+                <span class="sub"> · <code>${escapeHtml(p.short_id)}</code> · ${p.file_count} fájl</span>
+              </div>
+              <div>${connBadge(p)}</div>
+            </div>
+          `).join('');
+        }
+
+        renderFiles();
+
+        const trashEl = document.getElementById('trashList');
+        if (!data.trash.length) {
+          trashEl.innerHTML = '<div class="empty">Nincs törölt fájl a kukában.</div>';
+        } else {
+          trashEl.innerHTML = data.trash.map(t => `
+            <div class="peer-card">
+              <div><code>${escapeHtml(t.rel_path)}</code> <span class="sub">(${escapeHtml(t.stamp)} · ${fmtBytes(t.size)})</span></div>
+              <button onclick="postAction('/api/trash/restore', {stamp: '${escapeHtml(t.stamp)}', rel_path: '${escapeHtml(t.rel_path)}'})">Visszaállítás</button>
+            </div>
+          `).join('');
+        }
+      } catch (e) {
+        console.error(e);
+      }
+    }
+
+    loadDashboard();
+    setInterval(loadDashboard, 2000);
+  </script>
+</body>
+</html>
