@@ -1,0 +1,9 @@
+/target
+.env
+*.env.tmp
+device.key
+*.key.tmp
+state.json
+peers.json
+*.json.tmp
+.DS_Store

@@ -1,0 +1,306 @@
+use std::collections::{BTreeSet, HashMap};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail};
+use iroh::SecretKey;
+use rand::RngCore;
+
+use crate::auth::{
+    AuthMode, derive_host_endpoint_id, derive_host_secret_key, format_key, normalize_key,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    Host,
+    Peer,
+}
+
+impl Role {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Role::Host => "host",
+            Role::Peer => "peer",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "host" => Ok(Role::Host),
+            "peer" => Ok(Role::Peer),
+            other => bail!("Invalid FILEPASS_ROLE '{other}' (expected 'host' or 'peer')"),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Config {
+    pub key: String,
+    pub normalized_key: String,
+    pub role: Role,
+    pub sync_dir: PathBuf,
+    pub device_name: String,
+    pub sync_interval_secs: u64,
+    pub auth_mode: AuthMode,
+}
+
+pub fn config_dir() -> Result<PathBuf> {
+    if let Ok(override_dir) = std::env::var("FILEPASS_CONFIG_DIR")
+        && !override_dir.trim().is_empty()
+    {
+        return Ok(PathBuf::from(override_dir));
+    }
+    let home = std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .context("Could not determine home directory")?;
+    Ok(PathBuf::from(home).join(".config").join("filepass"))
+}
+
+pub fn default_sync_dir() -> Result<PathBuf> {
+    let home = std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .context("Could not determine home directory")?;
+    Ok(PathBuf::from(home).join("FilePass"))
+}
+
+pub fn default_device_name() -> String {
+    std::env::var("HOSTNAME")
+        .ok()
+        .or_else(|| {
+            std::process::Command::new("hostname")
+                .arg("-s")
+                .output()
+                .ok()
+                .and_then(|o| String::from_utf8(o.stdout).ok())
+                .map(|s| s.trim().to_string())
+        })
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "filepass-node".to_string())
+}
+
+pub fn env_file_path() -> Result<PathBuf> {
+    Ok(config_dir()?.join(".env"))
+}
+
+pub fn state_file_path() -> Result<PathBuf> {
+    Ok(config_dir()?.join("state.json"))
+}
+
+pub fn peers_file_path() -> Result<PathBuf> {
+    Ok(config_dir()?.join("peers.json"))
+}
+
+pub fn device_key_path() -> Result<PathBuf> {
+    Ok(config_dir()?.join("device.key"))
+}
+
+fn expand_tilde(raw: &str) -> PathBuf {
+    if raw == "~"
+        && let Ok(home) = std::env::var("HOME")
+    {
+        return PathBuf::from(home);
+    }
+    if let Some(rest) = raw.strip_prefix("~/")
+        && let Ok(home) = std::env::var("HOME")
+    {
+        return PathBuf::from(home).join(rest);
+    }
+    PathBuf::from(raw)
+}
+
+fn parse_env_file(path: &Path) -> Result<HashMap<String, String>> {
+    let mut vars = HashMap::new();
+    let content = fs::read_to_string(path)
+        .with_context(|| format!("Failed to read {}", path.display()))?;
+    for line in content.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=') {
+            let val = v.trim().trim_matches('"').trim_matches('\'').to_string();
+            vars.insert(k.trim().to_string(), val);
+        }
+    }
+    Ok(vars)
+}
+
+impl Config {
+    pub fn load() -> Result<Self> {
+        let env_path = env_file_path()?;
+        let vars = if env_path.exists() {
+            parse_env_file(&env_path)?
+        } else if std::env::var("FILEPASS_KEY").is_err() {
+            bail!(
+                "Configuration not found at {}. Run `filepass init` first.",
+                env_path.display()
+            );
+        } else {
+            HashMap::new()
+        };
+
+        let get = |k: &str| -> Option<String> {
+            std::env::var(k)
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .or_else(|| vars.get(k).cloned().filter(|v| !v.trim().is_empty()))
+        };
+
+        let raw_key = get("FILEPASS_KEY").context("Missing FILEPASS_KEY in .env")?;
+        let normalized_key = normalize_key(&raw_key)?;
+        let key = format_key(&normalized_key);
+
+        let role = match get("FILEPASS_ROLE") {
+            Some(r) => Role::parse(&r)?,
+            None => Role::Peer,
+        };
+
+        let sync_dir = match get("FILEPASS_SYNC_DIR") {
+            Some(p) => expand_tilde(&p),
+            None => default_sync_dir()?,
+        };
+
+        let device_name = get("FILEPASS_DEVICE_NAME").unwrap_or_else(default_device_name);
+        let sync_interval_secs = get("FILEPASS_SYNC_INTERVAL_SECS")
+            .unwrap_or_else(|| "15".to_string())
+            .parse::<u64>()
+            .context("Invalid FILEPASS_SYNC_INTERVAL_SECS")?
+            .max(3);
+
+        let auth_mode = match get("FILEPASS_AUTH_MODE").as_deref() {
+            Some("skillpass") => AuthMode::SkillPassOAuth {
+                issuer: get("SKILLPASS_ISSUER")
+                    .unwrap_or_else(|| "https://skillpass.id".to_string()),
+                client_id: get("SKILLPASS_CLIENT_ID").unwrap_or_default(),
+            },
+            _ => AuthMode::PreSharedKey { key: key.clone() },
+        };
+
+        Ok(Self {
+            key,
+            normalized_key,
+            role,
+            sync_dir,
+            device_name,
+            sync_interval_secs,
+            auth_mode,
+        })
+    }
+
+    pub fn save_env(&self) -> Result<PathBuf> {
+        let dir = config_dir()?;
+        fs::create_dir_all(&dir)?;
+        let env_path = env_file_path()?;
+
+        let content = format!(
+            "# FilePass konfiguráció (P2P titkosított fájlszinkron)\n\
+             # Másold át a FILEPASS_KEY értéket a többi gépre is!\n\
+             FILEPASS_KEY={}\n\
+             FILEPASS_ROLE={}\n\
+             FILEPASS_SYNC_DIR={}\n\
+             FILEPASS_DEVICE_NAME={}\n\
+             FILEPASS_SYNC_INTERVAL_SECS={}\n\
+             FILEPASS_AUTH_MODE=psk\n\
+             \n\
+             # Jövőbeli SkillPass.ID OAuth belépéshez fenntartva:\n\
+             # SKILLPASS_ISSUER=https://skillpass.id\n\
+             # SKILLPASS_CLIENT_ID=\n",
+            self.key,
+            self.role.as_str(),
+            self.sync_dir.display(),
+            self.device_name,
+            self.sync_interval_secs
+        );
+
+        let tmp = env_path.with_extension("env.tmp");
+        fs::write(&tmp, content)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+        }
+        fs::rename(&tmp, &env_path)?;
+        Ok(env_path)
+    }
+
+    pub fn load_or_create_device_secret(&self) -> Result<SecretKey> {
+        if self.role == Role::Host {
+            return Ok(derive_host_secret_key(&self.normalized_key));
+        }
+        let path = device_key_path()?;
+        if path.exists() {
+            let hex_str = fs::read_to_string(&path)?.trim().to_string();
+            let bytes = hex::decode(&hex_str).context("Invalid device.key hex")?;
+            let arr: [u8; 32] = bytes
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("device.key must be 32 bytes"))?;
+            return Ok(SecretKey::from_bytes(&arr));
+        }
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let mut bytes = [0u8; 32];
+        rand::rng().fill_bytes(&mut bytes);
+        let tmp = path.with_extension("key.tmp");
+        fs::write(&tmp, hex::encode(bytes))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+        }
+        fs::rename(&tmp, &path)?;
+        Ok(SecretKey::from_bytes(&bytes))
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct PeerStore {
+    pub peers: BTreeSet<String>,
+}
+
+impl PeerStore {
+    pub fn load_for_config(cfg: &Config, self_id: &str) -> Result<Self> {
+        Self::load_from_path(&peers_file_path()?, cfg, self_id)
+    }
+
+    pub fn load_from_path(path: &Path, cfg: &Config, self_id: &str) -> Result<Self> {
+        let mut peers = if path.exists() {
+            let raw = fs::read_to_string(path)?;
+            serde_json::from_str::<BTreeSet<String>>(&raw).unwrap_or_default()
+        } else {
+            BTreeSet::new()
+        };
+        let host_id = derive_host_endpoint_id(&cfg.normalized_key).to_string();
+        peers.insert(host_id);
+        peers.remove(self_id);
+        Ok(Self { peers })
+    }
+
+    pub fn merge_and_save_to<'a>(
+        &mut self,
+        path: &Path,
+        ids: impl IntoIterator<Item = &'a str>,
+        self_id: &str,
+    ) -> Result<bool> {
+        let mut changed = false;
+        for id in ids {
+            if !id.is_empty() && id != self_id && self.peers.insert(id.to_string()) {
+                changed = true;
+            }
+        }
+        if changed {
+            self.save_to_path(path)?;
+        }
+        Ok(changed)
+    }
+
+    pub fn save_to_path(&self, path: &Path) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let tmp = path.with_extension("json.tmp");
+        fs::write(&tmp, serde_json::to_string_pretty(&self.peers)?)?;
+        fs::rename(&tmp, path)?;
+        Ok(())
+    }
+}
