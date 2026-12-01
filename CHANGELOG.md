@@ -1,5 +1,11 @@
 # FilePass Változásnapló (Changelog)
 
+## v0.4.0
+- **Nagy fájlok (2 GB+) gyors és stabil átvitele:** Megszüntetve a 20 másodperces teljes munkamenet-időtúllépés (helyette 1 MiB-os streamelt blokkok és 45 másodperces csomagközi tétlenségi timeout), valamint nem-blokkoló háttér-hashelés és párhuzamos munkamenet-ütközés elleni védelem.
+- **Pontos Online / Offline és élő átviteli csík:** A társgép azonnal Online státuszba vált a kézfogás után, a felület tetején pedig élő előrehaladási csík (`%`, MB/GB, MB/s) mutatja a nagy fájlok küldését/letöltését.
+- **Mappaszerkezet és mappaszintű jogosultságok:** A felületről minden almappa külön beállítható: 🌐 *Közös (minden gép)*, 🔒 *Csak ezen a gépen (Privát)* vagy 👥 *Kiválasztott gépek* (opcionális *Csak olvasás* joggal), kétirányú szerver- és kliensoldali kényszerítéssel.
+- **macOS `Icon\r` kizárás és Finder-segítség:** A macOS mappa-ikon fájl (`Icon\r`) kizárva a szinkronból, valamint új **Mutatás Finderben (⌃⌘T)** gomb a könnyű Kedvencekhez tűzéshez.
+
 ## v0.3.0
 - Automatikus GitHub Releases frissítésfigyelő (induláskor + 4 óránként + kézi ellenőrzés).
 - Egykattintásos alkalmazás-frissítés és visszaállás (rollback) SHA-256 ellenőrzéssel a webes felületről, a tálca menüből vagy a `filepass update` / `filepass versions` parancsokkal.

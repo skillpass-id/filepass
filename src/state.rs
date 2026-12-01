@@ -114,7 +114,7 @@ pub fn now_unix_ms() -> u64 {
 }
 
 pub fn should_ignore(rel_path: &str) -> bool {
-    if rel_path.is_empty() {
+    if rel_path.is_empty() || rel_path.contains('\r') {
         return true;
     }
     let first = rel_path.split('/').next().unwrap_or("");
@@ -123,6 +123,7 @@ pub fn should_ignore(rel_path: &str) -> bool {
     }
     let name = rel_path.rsplit('/').next().unwrap_or(rel_path);
     name == ".DS_Store"
+        || name == "Icon\r"
         || name == "Thumbs.db"
         || name == "desktop.ini"
         || name == IGNORE_FILE_NAME
@@ -508,6 +509,9 @@ mod tests {
         assert!(safe_join(root, "/etc/passwd").is_err());
         assert!(safe_join(root, ".filepass-trash/a.txt").is_err());
         assert!(safe_join(root, "~$report.docx").is_err());
+        assert!(should_ignore("Icon\r"));
+        assert!(should_ignore("sub/Icon\r"));
+        assert!(safe_join(root, "Icon\r").is_err());
         assert!(safe_join(root, "photos/img.png").is_ok());
     }
 

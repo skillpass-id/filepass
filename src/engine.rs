@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
@@ -15,9 +15,14 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, RwLock, mpsc, watch};
 
 use crate::auth::{compute_hello_mac, derive_room_auth_key};
-use crate::config::{Config, PeerStore, peer_snapshots_file_path, peers_file_path, state_file_path};
+use crate::config::{
+    Config, PeerStore, peer_snapshots_file_path, peers_file_path, permissions_file_path,
+    state_file_path,
+};
+use crate::permissions::FolderPermissions;
 use crate::protocol::{
-    ALPN, ControlMsg, recv_control, recv_file_stream, send_control, send_file_stream,
+    ALPN, ControlMsg, TransferProgress, recv_control, recv_file_stream, send_control,
+    send_file_stream,
 };
 use crate::state::{
     EntryState, IgnoreRules, SyncState, compute_sync_plan, move_to_trash, now_unix_ms,
@@ -59,6 +64,8 @@ pub struct DashboardHandle {
     pub status: watch::Receiver<EngineStatus>,
     pub local_state: RwLock<SyncState>,
     pub peer_snapshots: RwLock<BTreeMap<String, PeerSnapshot>>,
+    pub permissions: Arc<RwLock<FolderPermissions>>,
+    pub active_transfer: Arc<RwLock<Option<TransferProgress>>>,
     pub updater: RwLock<UpdateStatus>,
     pub restart_flag: Arc<AtomicBool>,
     pub cmd_tx: mpsc::Sender<EngineCommand>,
@@ -78,12 +85,18 @@ impl DashboardHandle {
             .ok()
             .map(|p| load_peer_snapshots(&p))
             .unwrap_or_default();
+        let permissions = permissions_file_path()
+            .ok()
+            .and_then(|p| FolderPermissions::load(&p).ok())
+            .unwrap_or_default();
         let update_init = UpdateStatus::initial(&cfg.update_repo);
         Self {
             cfg,
             status,
             local_state: RwLock::new(local_state),
             peer_snapshots: RwLock::new(peer_snapshots),
+            permissions: Arc::new(RwLock::new(permissions)),
+            active_transfer: Arc::new(RwLock::new(None)),
             updater: RwLock::new(update_init),
             restart_flag: Arc::new(AtomicBool::new(false)),
             cmd_tx,
@@ -137,6 +150,19 @@ fn classify_connection_kind(conn: &iroh::endpoint::Connection) -> String {
     "relay".to_string()
 }
 
+struct ActivePeerGuard {
+    active_peers: Arc<StdMutex<HashSet<String>>>,
+    peer_id: String,
+}
+
+impl Drop for ActivePeerGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.active_peers.lock() {
+            guard.remove(&self.peer_id);
+        }
+    }
+}
+
 struct NodeCtx {
     cfg: Config,
     self_id: String,
@@ -144,13 +170,34 @@ struct NodeCtx {
     state_path: PathBuf,
     peers_path: PathBuf,
     snapshots_path: PathBuf,
+    permissions_path: PathBuf,
     sync_lock: Mutex<()>,
     peers: Mutex<PeerStore>,
+    active_peers: Arc<StdMutex<HashSet<String>>>,
     dashboard: Option<Arc<DashboardHandle>>,
     suppress_watch_until: StdMutex<Option<std::time::Instant>>,
 }
 
 impl NodeCtx {
+    fn try_acquire_peer(&self, peer_id: &str) -> Option<ActivePeerGuard> {
+        let mut guard = self.active_peers.lock().ok()?;
+        if guard.contains(peer_id) {
+            return None;
+        }
+        guard.insert(peer_id.to_string());
+        Some(ActivePeerGuard {
+            active_peers: Arc::clone(&self.active_peers),
+            peer_id: peer_id.to_string(),
+        })
+    }
+
+    fn is_peer_active(&self, peer_id: &str) -> bool {
+        self.active_peers
+            .lock()
+            .ok()
+            .is_some_and(|g| g.contains(peer_id))
+    }
+
     fn mark_internal_write(&self) {
         if let Ok(mut guard) = self.suppress_watch_until.lock() {
             *guard = Some(std::time::Instant::now() + Duration::from_secs(2));
@@ -163,6 +210,17 @@ impl NodeCtx {
             .ok()
             .and_then(|g| *g)
             .is_some_and(|until| std::time::Instant::now() < until)
+    }
+
+    fn progress_slot(&self) -> Option<&Arc<RwLock<Option<TransferProgress>>>> {
+        self.dashboard.as_ref().map(|d| &d.active_transfer)
+    }
+
+    async fn current_permissions(&self) -> FolderPermissions {
+        if let Some(dash) = &self.dashboard {
+            return dash.permissions.read().await.clone();
+        }
+        FolderPermissions::load(&self.permissions_path).unwrap_or_default()
     }
 
     async fn known_peers_vec(&self) -> Vec<String> {
@@ -182,10 +240,17 @@ impl NodeCtx {
     }
 
     async fn reconcile_and_load_state(&self) -> Result<SyncState> {
-        let mut state = SyncState::load(&self.state_path)?;
-        if reconcile_local_dir(&self.cfg.sync_dir, &mut state)? {
-            state.save(&self.state_path)?;
-        }
+        let sync_dir = self.cfg.sync_dir.clone();
+        let state_path = self.state_path.clone();
+        let state = tokio::task::spawn_blocking(move || -> Result<SyncState> {
+            let mut state = SyncState::load(&state_path)?;
+            if reconcile_local_dir(&sync_dir, &mut state)? {
+                state.save(&state_path)?;
+            }
+            Ok(state)
+        })
+        .await??;
+
         if let Some(dash) = &self.dashboard {
             *dash.local_state.write().await = state.clone();
         }
@@ -196,6 +261,34 @@ impl NodeCtx {
         if let Some(dash) = &self.dashboard {
             *dash.local_state.write().await = state.clone();
         }
+    }
+
+    async fn mark_peer_online(
+        &self,
+        endpoint_id: &str,
+        device_name: &str,
+        connection_kind: &str,
+    ) {
+        let Some(dash) = &self.dashboard else {
+            return;
+        };
+        let mut guard = dash.peer_snapshots.write().await;
+        let existing_manifest = guard
+            .get(endpoint_id)
+            .map(|s| s.manifest.clone())
+            .unwrap_or_default();
+        guard.insert(
+            endpoint_id.to_string(),
+            PeerSnapshot {
+                endpoint_id: endpoint_id.to_string(),
+                device_name: device_name.to_string(),
+                online: true,
+                connection_kind: connection_kind.to_string(),
+                last_seen_ms: now_unix_ms(),
+                manifest: existing_manifest,
+            },
+        );
+        let _ = save_peer_snapshots(&self.snapshots_path, &guard);
     }
 
     async fn record_peer_snapshot(
@@ -222,6 +315,9 @@ impl NodeCtx {
     }
 
     async fn mark_peer_offline(&self, endpoint_id: &str) {
+        if self.is_peer_active(endpoint_id) {
+            return;
+        }
         let Some(dash) = &self.dashboard else {
             return;
         };
@@ -261,6 +357,7 @@ pub async fn run_engine(
     let state_path = state_file_path()?;
     let peers_path = peers_file_path()?;
     let snapshots_path = peer_snapshots_file_path()?;
+    let permissions_path = permissions_file_path()?;
 
     let endpoint = Endpoint::builder(presets::N0)
         .secret_key(secret_key)
@@ -294,8 +391,10 @@ pub async fn run_engine(
         state_path,
         peers_path,
         snapshots_path,
+        permissions_path,
         sync_lock: Mutex::new(()),
         peers: Mutex::new(peer_store),
+        active_peers: Arc::new(StdMutex::new(HashSet::new())),
         dashboard,
         suppress_watch_until: StdMutex::new(None),
     });
@@ -336,7 +435,7 @@ pub async fn run_engine(
             let ctx_cloned = Arc::clone(&accept_ctx);
             let status_cloned = accept_status.clone();
             tokio::spawn(async move {
-                match handle_incoming_connection(incoming, &ctx_cloned).await {
+                match handle_incoming_connection(incoming, &ctx_cloned, &status_cloned).await {
                     Ok(changed) => {
                         let known = ctx_cloned.peers.lock().await.peers.len();
                         let now_str = Local::now().format("%H:%M:%S").to_string();
@@ -394,7 +493,6 @@ pub async fn run_engine(
     let mut update_interval = tokio::time::interval(Duration::from_secs(4 * 3600));
     let mut paused = false;
 
-    // Trigger initial background update check 8 seconds after startup.
     if let Some(dash) = ctx.dashboard.clone() {
         let upd_tx = dash.cmd_tx.clone();
         tokio::spawn(async move {
@@ -501,18 +599,24 @@ async fn run_sync_round(
         let Ok(peer_id) = peer_str.parse::<EndpointId>() else {
             continue;
         };
-        let fut = run_outgoing_session(endpoint, peer_id, peer_id, ctx);
-        match tokio::time::timeout(Duration::from_secs(20), fut).await {
-            Ok(Ok(_changed)) => {
+
+        let Some(_peer_guard) = ctx.try_acquire_peer(peer_str) else {
+            // An incoming or previous sync session with this peer is already in progress (e.g. multi-GB transfer).
+            reachable += 1;
+            continue;
+        };
+
+        match run_outgoing_session(endpoint, peer_id, peer_id, ctx, status_tx).await {
+            Ok(_changed) => {
                 reachable += 1;
             }
-            Ok(Err(e)) => {
+            Err(e) => {
+                drop(_peer_guard);
                 ctx.mark_peer_offline(peer_str).await;
-                eprintln!("[sync] Peer {} unreachable/error: {e:#}", &peer_str[..8.min(peer_str.len())]);
-            }
-            Err(_) => {
-                ctx.mark_peer_offline(peer_str).await;
-                eprintln!("[sync] Peer {} timed out", &peer_str[..8.min(peer_str.len())]);
+                eprintln!(
+                    "[sync] Peer {} unreachable/error: {e:#}",
+                    &peer_str[..8.min(peer_str.len())]
+                );
             }
         }
     }
@@ -533,14 +637,49 @@ async fn run_sync_round(
     });
 }
 
+fn filter_manifest_for_peer(
+    entries: &BTreeMap<String, EntryState>,
+    perms: &FolderPermissions,
+    peer_id: &str,
+) -> BTreeMap<String, EntryState> {
+    entries
+        .iter()
+        .filter(|(path, _)| !should_ignore(path) && perms.can_peer_read(path, peer_id))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect()
+}
+
+fn filter_remote_manifest_for_pull(
+    entries: &BTreeMap<String, EntryState>,
+    perms: &FolderPermissions,
+    peer_id: &str,
+) -> BTreeMap<String, EntryState> {
+    entries
+        .iter()
+        .filter(|(path, _)| {
+            !should_ignore(path)
+                && !perms.is_local_only(path)
+                && perms.can_peer_write(path, peer_id)
+        })
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect()
+}
+
 async fn apply_pull_phase(
     ctx: &NodeCtx,
+    remote_id: &str,
+    peer_name: &str,
+    perms: &FolderPermissions,
     send: &mut iroh::endpoint::SendStream,
     recv: &mut iroh::endpoint::RecvStream,
     local_state: &mut SyncState,
     remote_state: &SyncState,
 ) -> Result<bool> {
-    let plan = compute_sync_plan(local_state, remote_state);
+    let filtered_remote = SyncState {
+        entries: filter_remote_manifest_for_pull(&remote_state.entries, perms, remote_id),
+        last_synced_hashes: BTreeMap::new(),
+    };
+    let plan = compute_sync_plan(local_state, &filtered_remote);
     let conflict_set: BTreeSet<String> = plan.conflict_files.iter().cloned().collect();
     let mut changed = false;
 
@@ -581,7 +720,15 @@ async fn apply_pull_phase(
 
         send_control(send, &ControlMsg::RequestFile { path: path.clone() }).await?;
         ctx.mark_internal_write();
-        if let Some(new_entry) = recv_file_stream(recv, &ctx.cfg.sync_dir, &path).await? {
+        if let Some(new_entry) = recv_file_stream(
+            recv,
+            &ctx.cfg.sync_dir,
+            &path,
+            peer_name,
+            ctx.progress_slot(),
+        )
+        .await?
+        {
             if let EntryState::Present { ref sha256, .. } = new_entry {
                 local_state
                     .last_synced_hashes
@@ -593,15 +740,14 @@ async fn apply_pull_phase(
         }
     }
 
-    // Also update last_synced_hashes for files already identical on both peers.
     for (path, entry) in &local_state.entries {
-        if should_ignore(path) {
+        if should_ignore(path) || perms.is_local_only(path) {
             continue;
         }
         if let (
             EntryState::Present { sha256: l_hash, .. },
             Some(EntryState::Present { sha256: r_hash, .. }),
-        ) = (entry, remote_state.entries.get(path))
+        ) = (entry, filtered_remote.entries.get(path))
             && l_hash == r_hash
         {
             local_state
@@ -620,6 +766,9 @@ async fn apply_pull_phase(
 
 async fn serve_pull_phase(
     ctx: &NodeCtx,
+    remote_id: &str,
+    peer_name: &str,
+    perms: &FolderPermissions,
     send: &mut iroh::endpoint::SendStream,
     recv: &mut iroh::endpoint::RecvStream,
     local_state: &SyncState,
@@ -628,9 +777,21 @@ async fn serve_pull_phase(
     loop {
         match recv_control(recv).await? {
             ControlMsg::RequestFile { path } => {
+                if !perms.can_peer_read(&path, remote_id) || should_ignore(&path) {
+                    send_control(send, &ControlMsg::FileNotFound { path }).await?;
+                    continue;
+                }
                 match local_state.entries.get(&path) {
                     Some(entry) => {
-                        send_file_stream(send, &ctx.cfg.sync_dir, &path, entry).await?;
+                        send_file_stream(
+                            send,
+                            &ctx.cfg.sync_dir,
+                            &path,
+                            entry,
+                            peer_name,
+                            ctx.progress_slot(),
+                        )
+                        .await?;
                         remote_manifest.insert(path, entry.clone());
                     }
                     None => {
@@ -651,8 +812,12 @@ async fn run_outgoing_session<A: Into<iroh::EndpointAddr>>(
     remote_addr: A,
     remote_id: EndpointId,
     ctx: &NodeCtx,
+    status_tx: &watch::Sender<EngineStatus>,
 ) -> Result<bool> {
-    let conn = endpoint.connect(remote_addr, ALPN).await?;
+    let conn = tokio::time::timeout(Duration::from_secs(15), endpoint.connect(remote_addr, ALPN))
+        .await
+        .map_err(|_| anyhow::anyhow!("Connect timeout (15s)"))??;
+
     let remote_id_str = remote_id.to_string();
     let (mut send, mut recv) = conn.open_bi().await?;
 
@@ -706,12 +871,25 @@ async fn run_outgoing_session<A: Into<iroh::EndpointAddr>>(
 
     ctx.merge_peers(&remote_peers, &remote_id_str).await;
 
+    let conn_kind = classify_connection_kind(&conn);
+    ctx.mark_peer_online(&remote_id_str, &peer_device_name, &conn_kind)
+        .await;
+    status_tx.send_modify(|st| {
+        st.connected_peers = st.connected_peers.max(1);
+        if !st.paused {
+            st.state_label = "Online — szinkronizálás…".to_string();
+        }
+    });
+
     let _lock = ctx.sync_lock.lock().await;
     let mut local_state = ctx.reconcile_and_load_state().await?;
+    let perms = ctx.current_permissions().await;
+    let outgoing_entries = filter_manifest_for_peer(&local_state.entries, &perms, &remote_id_str);
+
     send_control(
         &mut send,
         &ControlMsg::Manifest {
-            entries: local_state.entries.clone(),
+            entries: outgoing_entries,
         },
     )
     .await?;
@@ -725,8 +903,28 @@ async fn run_outgoing_session<A: Into<iroh::EndpointAddr>>(
         last_synced_hashes: BTreeMap::new(),
     };
 
-    let changed = apply_pull_phase(ctx, &mut send, &mut recv, &mut local_state, &remote_state).await?;
-    serve_pull_phase(ctx, &mut send, &mut recv, &local_state, &mut remote_entries).await?;
+    let changed = apply_pull_phase(
+        ctx,
+        &remote_id_str,
+        &peer_device_name,
+        &perms,
+        &mut send,
+        &mut recv,
+        &mut local_state,
+        &remote_state,
+    )
+    .await?;
+    serve_pull_phase(
+        ctx,
+        &remote_id_str,
+        &peer_device_name,
+        &perms,
+        &mut send,
+        &mut recv,
+        &local_state,
+        &mut remote_entries,
+    )
+    .await?;
 
     let conn_kind = classify_connection_kind(&conn);
     ctx.record_peer_snapshot(&remote_id_str, &peer_device_name, &conn_kind, remote_entries)
@@ -737,7 +935,11 @@ async fn run_outgoing_session<A: Into<iroh::EndpointAddr>>(
     Ok(changed)
 }
 
-async fn handle_incoming_connection(incoming: iroh::endpoint::Incoming, ctx: &NodeCtx) -> Result<bool> {
+async fn handle_incoming_connection(
+    incoming: iroh::endpoint::Incoming,
+    ctx: &NodeCtx,
+    status_tx: &watch::Sender<EngineStatus>,
+) -> Result<bool> {
     let conn = incoming.await?;
     let remote_id_str = conn.remote_id().to_string();
     let (mut send, mut recv) = conn.accept_bi().await?;
@@ -783,6 +985,17 @@ async fn handle_incoming_connection(incoming: iroh::endpoint::Incoming, ctx: &No
         bail!("Rejected unauthorized peer {remote_id_str}");
     }
 
+    let Some(_peer_guard) = ctx.try_acquire_peer(&remote_id_str) else {
+        let _ = send_control(
+            &mut send,
+            &ControlMsg::Error {
+                message: "Sync session already active with this peer".to_string(),
+            },
+        )
+        .await;
+        return Ok(false);
+    };
+
     ctx.merge_peers(&remote_peers, &remote_id_str).await;
 
     let mut nonce_s = [0u8; 16];
@@ -810,8 +1023,19 @@ async fn handle_incoming_connection(incoming: iroh::endpoint::Incoming, ctx: &No
     )
     .await?;
 
+    let conn_kind = classify_connection_kind(&conn);
+    ctx.mark_peer_online(&remote_id_str, &peer_device_name, &conn_kind)
+        .await;
+    status_tx.send_modify(|st| {
+        st.connected_peers = st.connected_peers.max(1);
+        if !st.paused {
+            st.state_label = "Online — szinkronizálás…".to_string();
+        }
+    });
+
     let _lock = ctx.sync_lock.lock().await;
     let mut local_state = ctx.reconcile_and_load_state().await?;
+    let perms = ctx.current_permissions().await;
 
     let mut remote_entries = match recv_control(&mut recv).await? {
         ControlMsg::Manifest { entries } => entries,
@@ -822,16 +1046,37 @@ async fn handle_incoming_connection(incoming: iroh::endpoint::Incoming, ctx: &No
         last_synced_hashes: BTreeMap::new(),
     };
 
+    let outgoing_entries = filter_manifest_for_peer(&local_state.entries, &perms, &remote_id_str);
     send_control(
         &mut send,
         &ControlMsg::Manifest {
-            entries: local_state.entries.clone(),
+            entries: outgoing_entries,
         },
     )
     .await?;
 
-    serve_pull_phase(ctx, &mut send, &mut recv, &local_state, &mut remote_entries).await?;
-    let changed = apply_pull_phase(ctx, &mut send, &mut recv, &mut local_state, &remote_state).await?;
+    serve_pull_phase(
+        ctx,
+        &remote_id_str,
+        &peer_device_name,
+        &perms,
+        &mut send,
+        &mut recv,
+        &local_state,
+        &mut remote_entries,
+    )
+    .await?;
+    let changed = apply_pull_phase(
+        ctx,
+        &remote_id_str,
+        &peer_device_name,
+        &perms,
+        &mut send,
+        &mut recv,
+        &mut local_state,
+        &remote_state,
+    )
+    .await?;
 
     let conn_kind = classify_connection_kind(&conn);
     ctx.record_peer_snapshot(&remote_id_str, &peer_device_name, &conn_kind, remote_entries)
@@ -847,6 +1092,7 @@ mod tests {
     use super::*;
     use crate::auth::{AuthMode, derive_host_secret_key, generate_sync_key, normalize_key};
     use crate::config::Role;
+    use crate::permissions::FolderVisibility;
     use crate::state::TRASH_DIR_NAME;
 
     fn test_ctx(dir: PathBuf, key: &str, role: Role, self_id: String) -> Arc<NodeCtx> {
@@ -867,6 +1113,7 @@ mod tests {
         let state_path = dir.join("state.json");
         let peers_path = dir.join("peers.json");
         let snapshots_path = dir.join("peer_snapshots.json");
+        let permissions_path = dir.join("permissions.json");
         let peer_store = PeerStore::load_from_path(&peers_path, &cfg, &self_id).unwrap();
         Arc::new(NodeCtx {
             cfg,
@@ -875,11 +1122,26 @@ mod tests {
             state_path,
             peers_path,
             snapshots_path,
+            permissions_path,
             sync_lock: Mutex::new(()),
             peers: Mutex::new(peer_store),
+            active_peers: Arc::new(StdMutex::new(HashSet::new())),
             dashboard: None,
             suppress_watch_until: StdMutex::new(None),
         })
+    }
+
+    fn dummy_status_tx() -> watch::Sender<EngineStatus> {
+        let (tx, _) = watch::channel(EngineStatus {
+            endpoint_id: String::new(),
+            connected_peers: 0,
+            known_peers: 0,
+            last_sync: None,
+            paused: false,
+            state_label: "test".into(),
+            available_update: None,
+        });
+        tx
     }
 
     #[tokio::test]
@@ -922,20 +1184,23 @@ mod tests {
         std::fs::create_dir_all(ctx_b.cfg.sync_dir.join("sub")).unwrap();
         std::fs::write(ctx_b.cfg.sync_dir.join("sub/from_b.txt"), b"hello from B").unwrap();
 
+        let st_tx = dummy_status_tx();
         let accept_a = ep_a.clone();
         let accept_ctx = Arc::clone(&ctx_a);
+        let accept_st = st_tx.clone();
         let server = tokio::spawn(async move {
             for _ in 0..3 {
                 if let Some(incoming) = accept_a.accept().await {
                     let c = Arc::clone(&accept_ctx);
+                    let st = accept_st.clone();
                     tokio::spawn(async move {
-                        let _ = handle_incoming_connection(incoming, &c).await;
+                        let _ = handle_incoming_connection(incoming, &c, &st).await;
                     });
                 }
             }
         });
 
-        run_outgoing_session(&ep_b, ep_a.addr(), ep_a.id(), &ctx_b)
+        run_outgoing_session(&ep_b, ep_a.addr(), ep_a.id(), &ctx_b, &st_tx)
             .await
             .unwrap();
 
@@ -950,20 +1215,81 @@ mod tests {
 
         tokio::time::sleep(Duration::from_millis(20)).await;
         std::fs::remove_file(ctx_b.cfg.sync_dir.join("from_a.txt")).unwrap();
-        run_outgoing_session(&ep_b, ep_a.addr(), ep_a.id(), &ctx_b)
+        run_outgoing_session(&ep_b, ep_a.addr(), ep_a.id(), &ctx_b, &st_tx)
             .await
             .unwrap();
 
         assert!(!ctx_a.cfg.sync_dir.join("from_a.txt").exists());
         assert!(ctx_a.cfg.sync_dir.join(TRASH_DIR_NAME).exists());
 
-        let wrong_res = run_outgoing_session(&ep_c, ep_a.addr(), ep_a.id(), &ctx_c).await;
+        let wrong_res = run_outgoing_session(&ep_c, ep_a.addr(), ep_a.id(), &ctx_c, &st_tx).await;
         assert!(wrong_res.is_err());
 
         server.abort();
         ep_a.close().await;
         ep_b.close().await;
         ep_c.close().await;
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn e2e_permissions_keep_local_folder_isolated() {
+        let base = std::env::temp_dir().join(format!("filepass_perm_{}", now_unix_ms()));
+        let dir_a = base.join("node_a");
+        let dir_b = base.join("node_b");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+
+        let key = generate_sync_key();
+        let norm = normalize_key(&key).unwrap();
+        let host_secret = derive_host_secret_key(&norm);
+
+        let ep_a = Endpoint::builder(presets::Minimal)
+            .secret_key(host_secret)
+            .alpns(vec![ALPN.to_vec()])
+            .bind()
+            .await
+            .unwrap();
+        let ep_b = Endpoint::builder(presets::Minimal)
+            .alpns(vec![ALPN.to_vec()])
+            .bind()
+            .await
+            .unwrap();
+
+        let ctx_a = test_ctx(dir_a, &key, Role::Host, ep_a.id().to_string());
+        let ctx_b = test_ctx(dir_b, &key, Role::Peer, ep_b.id().to_string());
+
+        let mut perms_a = FolderPermissions::default();
+        perms_a.set_rule("privat", FolderVisibility::LocalOnly);
+        perms_a.save(&ctx_a.permissions_path).unwrap();
+
+        std::fs::create_dir_all(ctx_a.cfg.sync_dir.join("privat")).unwrap();
+        std::fs::write(ctx_a.cfg.sync_dir.join("privat/secret.txt"), b"only-a").unwrap();
+        std::fs::write(ctx_a.cfg.sync_dir.join("public.txt"), b"everyone").unwrap();
+
+        let st_tx = dummy_status_tx();
+        let accept_a = ep_a.clone();
+        let accept_ctx = Arc::clone(&ctx_a);
+        let accept_st = st_tx.clone();
+        let server = tokio::spawn(async move {
+            if let Some(incoming) = accept_a.accept().await {
+                let _ = handle_incoming_connection(incoming, &accept_ctx, &accept_st).await;
+            }
+        });
+
+        run_outgoing_session(&ep_b, ep_a.addr(), ep_a.id(), &ctx_b, &st_tx)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            std::fs::read(ctx_b.cfg.sync_dir.join("public.txt")).unwrap(),
+            b"everyone"
+        );
+        assert!(!ctx_b.cfg.sync_dir.join("privat/secret.txt").exists());
+
+        server.abort();
+        ep_a.close().await;
+        ep_b.close().await;
         let _ = std::fs::remove_dir_all(&base);
     }
 }

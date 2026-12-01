@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>FilePass — Állapot, Társgépek és Verziók</title>
+  <title>FilePass — Állapot, Mappák és Jogosultságok</title>
   <style>
     :root {
       --bg: #0f172a;
@@ -24,7 +24,7 @@
       padding: 24px;
       line-height: 1.5;
     }
-    .container { max-width: 1080px; margin: 0 auto; }
+    .container { max-width: 1120px; margin: 0 auto; }
     .banner {
       display: none;
       align-items: center;
@@ -37,6 +37,20 @@
       margin-bottom: 18px;
     }
     .banner.visible { display: flex; flex-wrap: wrap; }
+    .progress-wrap {
+      width: 100%;
+      height: 8px;
+      background: #0f172a;
+      border-radius: 999px;
+      overflow: hidden;
+      margin-top: 8px;
+    }
+    .progress-bar {
+      height: 100%;
+      background: linear-gradient(90deg, #0284c7, #22c55e);
+      width: 0%;
+      transition: width 0.25s ease;
+    }
     header {
       display: flex;
       flex-wrap: wrap;
@@ -76,16 +90,48 @@
       margin-bottom: 20px;
     }
     .card h2 { margin: 0 0 12px; font-size: 15px; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }
-    .peer-card, .release-card {
+    .guide-box {
+      background: rgba(15, 23, 42, 0.6);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px 14px;
+      font-size: 13px;
+      margin-bottom: 14px;
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+      gap: 10px;
+    }
+    .peer-card, .release-card, .folder-card {
       display: flex;
       justify-content: space-between;
       align-items: flex-start;
-      gap: 14px;
+      flex-wrap: wrap;
+      gap: 12px;
       padding: 12px 14px;
       border: 1px solid var(--border);
       border-radius: 10px;
       margin-bottom: 10px;
       background: rgba(15, 23, 42, 0.5);
+    }
+    .folder-controls {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+    }
+    .peer-checks {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-top: 6px;
+      font-size: 12px;
+    }
+    .peer-checks label {
+      background: #0f172a;
+      border: 1px solid var(--border);
+      padding: 3px 8px;
+      border-radius: 6px;
+      cursor: pointer;
     }
     .release-body {
       margin-top: 6px;
@@ -104,18 +150,18 @@
     .badge.ok { background: rgba(34, 197, 94, 0.16); color: #4ade80; }
     .badge.warn { background: rgba(245, 158, 11, 0.16); color: #fbbf24; }
     .badge.info { background: rgba(56, 189, 248, 0.16); color: #38bdf8; }
+    .badge.priv { background: rgba(168, 85, 247, 0.18); color: #c084fc; }
     .badge.off { background: rgba(148, 163, 184, 0.15); color: #94a3b8; }
     .toolbar { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 12px; flex-wrap: wrap; }
-    input[type="search"] {
+    input[type="search"], input[type="text"], select {
       background: #0f172a;
       color: var(--text);
       border: 1px solid var(--border);
       border-radius: 8px;
       padding: 8px 12px;
       font-size: 13px;
-      width: 280px;
-      max-width: 100%;
     }
+    input[type="search"] { width: 280px; max-width: 100%; }
     table { width: 100%; border-collapse: collapse; font-size: 13px; }
     th, td { text-align: left; padding: 10px 8px; border-bottom: 1px solid var(--border); }
     th { color: var(--muted); font-weight: 600; }
@@ -150,9 +196,17 @@
         <span class="sub"> (jelenlegi: <span id="bannerCurrent">-</span>)</span>
       </div>
       <div class="actions">
-        <button class="primary" id="bannerInstallBtn" onclick="installLatestFromBanner()">Frissítés most</button>
-        <button onclick="document.getElementById('about').scrollIntoView({behavior:'smooth'})">Újdonságok megtekintése</button>
+        <button class="primary" onclick="installLatestFromBanner()">Frissítés most</button>
+        <button onclick="document.getElementById('about').scrollIntoView({behavior:'smooth'})">Újdonságok</button>
       </div>
+    </div>
+
+    <div id="transferBanner" class="banner" style="flex-direction: column; align-items: stretch;">
+      <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px;">
+        <strong id="transferLabel">Átvitel folyamatban…</strong>
+        <span class="sub" id="transferStats">-</span>
+      </div>
+      <div class="progress-wrap"><div class="progress-bar" id="transferBar"></div></div>
     </div>
 
     <header>
@@ -163,6 +217,9 @@
           <div class="sub">
             Eszköz: <strong id="deviceName">-</strong> · Mappa: <code id="syncDir">-</code> · Kulcs: <code id="syncKey">-</code>
           </div>
+          <div class="sub" style="margin-top: 4px;">
+            💡 Finder Kedvencekhez adás: kattints a <strong>Mutatás Finderben</strong> gombra, majd nyomd meg a <code>⌃⌘T</code>-t (vagy húzd az oldalsávba).
+          </div>
         </div>
       </div>
       <div class="actions">
@@ -170,6 +227,7 @@
         <button class="primary" onclick="postAction('/api/sync-now')">Szinkronizálás most</button>
         <button id="pauseBtn" onclick="postAction('/api/toggle-pause')">Szüneteltetés</button>
         <button onclick="postAction('/api/open-folder')">Mappa megnyitása</button>
+        <button onclick="postAction('/api/reveal-folder')">Mutatás Finderben (⌃⌘T)</button>
         <button onclick="document.getElementById('about').scrollIntoView({behavior:'smooth'})">Névjegy & Verziók</button>
       </div>
     </header>
@@ -177,6 +235,28 @@
     <div class="card">
       <h2>Csatlakoztatott és ismert társgépek</h2>
       <div id="peersList" class="empty">Betöltés…</div>
+    </div>
+
+    <div class="card">
+      <div class="toolbar">
+        <h2 style="margin: 0;">Mappaszerkezet és jogosultságok</h2>
+        <div class="folder-controls">
+          <input type="text" id="newFolderName" placeholder="Új mappa neve (pl. privat)" />
+          <select id="newFolderMode">
+            <option value="shared_all">🌐 Közös (minden gép)</option>
+            <option value="local_only">🔒 Csak ezen a gépen</option>
+          </select>
+          <button class="primary" onclick="createFolder()">Mappa létrehozása</button>
+        </div>
+      </div>
+
+      <div class="guide-box">
+        <div><strong>🌐 Közös (Minden gép)</strong><br><span class="sub">Minden azonos kulccsal csatlakoztatott gépre szinkronizálódik (gyökérszinten lévő fájlok is).</span></div>
+        <div><strong>🔒 Csak ezen a gépen (Privát)</strong><br><span class="sub">Csak ezen a gépen marad meg — egyetlen társgép sem látja és nem tölti le.</span></div>
+        <div><strong>👥 Kiválasztott gépek</strong><br><span class="sub">Csak az általad bepipált partnerekkel szinkronizálódik (választható „Csak olvasás” móddal).</span></div>
+      </div>
+
+      <div id="foldersList" class="empty">Betöltés…</div>
     </div>
 
     <div class="card">
@@ -222,6 +302,7 @@
   <script>
     const TOKEN = new URLSearchParams(window.location.search).get('token') || '';
     let latestData = null;
+    let editingFolder = null;
 
     const LOGO_SVG = `{{FAVICON_SVG}}`;
     document.getElementById('logo').innerHTML = LOGO_SVG;
@@ -258,6 +339,38 @@
       if (!latestData) return;
       await navigator.clipboard.writeText(latestData.key);
       alert('Kulcs kimásolva: ' + latestData.key);
+    }
+
+    async function createFolder() {
+      const name = document.getElementById('newFolderName').value.trim();
+      const mode = document.getElementById('newFolderMode').value;
+      if (!name) return;
+      await postAction('/api/folders/create', { name, mode, allowed_peers: [] });
+      document.getElementById('newFolderName').value = '';
+    }
+
+    async function setFolderMode(folderName, mode) {
+      if (mode === 'selected_peers') {
+        editingFolder = folderName;
+        renderFolders(latestData);
+        return;
+      }
+      editingFolder = null;
+      await postAction('/api/permissions/set', { folder: folderName, mode, allowed_peers: [], read_only_peers: [] });
+    }
+
+    async function saveSelectedPeers(folderName, idx) {
+      const checks = document.querySelectorAll(`.peer-allow-${idx}:checked`);
+      const roChecks = document.querySelectorAll(`.peer-ro-${idx}:checked`);
+      const allowed_peers = Array.from(checks).map(el => el.value);
+      const read_only_peers = Array.from(roChecks).map(el => el.value);
+      editingFolder = null;
+      await postAction('/api/permissions/set', {
+        folder: folderName,
+        mode: 'selected_peers',
+        allowed_peers,
+        read_only_peers
+      });
     }
 
     async function checkUpdates() {
@@ -307,6 +420,67 @@
       }
     }
 
+    function renderFolders(data) {
+      const el = document.getElementById('foldersList');
+      if (!data.folders || !data.folders.length) {
+        el.innerHTML = '<div class="empty">Még nincs almappa a szinkron mappában. Hozz létre egyet fent (pl. <code>privat</code> vagy <code>kozos</code>)!</div>';
+        return;
+      }
+      el.innerHTML = data.folders.map((f, idx) => {
+        const mode = f.visibility.mode || 'shared_all';
+        let badge = '<span class="badge ok">🌐 Közös (Minden gép)</span>';
+        if (mode === 'local_only') {
+          badge = '<span class="badge priv">🔒 Csak ezen a gépen</span>';
+        } else if (mode === 'selected_peers') {
+          const names = f.visible_on_peers.length ? f.visible_on_peers.join(', ') : 'nincs kiválasztott társ';
+          badge = `<span class="badge info">👥 Kiválasztott gépek (${escapeHtml(names)})</span>`;
+        }
+
+        const isEditingPeers = (mode === 'selected_peers' || editingFolder === f.name);
+        let peerEditor = '';
+        if (isEditingPeers && data.peers.length) {
+          const curAllowed = f.visibility.allowed_peers || [];
+          const curRo = f.visibility.read_only_peers || [];
+          peerEditor = `
+            <div style="width: 100%; margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--border);">
+              <div class="sub">Válaszd ki, mely társgépek lássák a(z) <code>${escapeHtml(f.name)}</code> mappát:</div>
+              <div class="peer-checks">
+                ${data.peers.map(p => `
+                  <label>
+                    <input type="checkbox" class="peer-allow-${idx}" value="${escapeHtml(p.endpoint_id)}" ${curAllowed.includes(p.endpoint_id) ? 'checked' : ''} />
+                    ${escapeHtml(p.device_name)}
+                  </label>
+                  <label title="A társgép csak letöltheti, nem módosíthatja">
+                    <input type="checkbox" class="peer-ro-${idx}" value="${escapeHtml(p.endpoint_id)}" ${curRo.includes(p.endpoint_id) ? 'checked' : ''} />
+                    Csak olvasás
+                  </label>
+                `).join('')}
+                <button class="primary" onclick="saveSelectedPeers('${escapeHtml(f.name)}', ${idx})">Jogosultság mentése</button>
+              </div>
+            </div>
+          `;
+        }
+
+        return `
+          <div class="folder-card">
+            <div>
+              <strong>📁 ${escapeHtml(f.name)}</strong>
+              <span class="sub"> · ${f.file_count} fájl · ${fmtBytes(f.total_bytes)}</span>
+              <div style="margin-top: 4px;">${badge}</div>
+            </div>
+            <div class="folder-controls">
+              <select onchange="setFolderMode('${escapeHtml(f.name)}', this.value)">
+                <option value="shared_all" ${mode === 'shared_all' ? 'selected' : ''}>🌐 Közös (minden gép)</option>
+                <option value="local_only" ${mode === 'local_only' ? 'selected' : ''}>🔒 Csak ezen a gépen</option>
+                <option value="selected_peers" ${isEditingPeers ? 'selected' : ''}>👥 Kiválasztott gépek…</option>
+              </select>
+            </div>
+            ${peerEditor}
+          </div>
+        `;
+      }).join('');
+    }
+
     function renderFiles() {
       const q = (document.getElementById('searchInput').value || '').toLowerCase();
       const tbody = document.getElementById('filesBody');
@@ -317,8 +491,10 @@
       const filtered = latestData.files.filter(f => f.path.toLowerCase().includes(q));
       tbody.innerHTML = filtered.map(f => {
         let badge = '';
-        if (f.total_peers === 0) {
-          badge = '<span class="badge off">📁 Csak ezen a gépen (nincs még társ)</span>';
+        if (f.local_only) {
+          badge = '<span class="badge priv">🔒 Csak ezen a gépen (Privát)</span>';
+        } else if (f.total_peers === 0) {
+          badge = '<span class="badge off">📁 Várakozik társgépre</span>';
         } else if (f.synced_peers === f.total_peers) {
           badge = `<span class="badge ok">✅ Mindenhol szinkronizálva (${f.synced_peers}/${f.total_peers} társ)</span>`;
         } else {
@@ -394,6 +570,20 @@
       }).join('');
     }
 
+    function renderTransfer(tr) {
+      const el = document.getElementById('transferBanner');
+      if (!tr) {
+        el.classList.remove('visible');
+        return;
+      }
+      el.classList.add('visible');
+      const pct = tr.total_bytes > 0 ? Math.min(100, Math.round((tr.bytes_done / tr.total_bytes) * 100)) : 0;
+      const dir = tr.direction === 'upload' ? '⬆️ Küldés' : '⬇️ Letöltés';
+      document.getElementById('transferLabel').textContent = `${dir}: ${tr.file_path} (${tr.peer_name})`;
+      document.getElementById('transferStats').textContent = `${pct}% · ${fmtBytes(tr.bytes_done)} / ${fmtBytes(tr.total_bytes)} · ${fmtBytes(tr.speed_bps)}/s`;
+      document.getElementById('transferBar').style.width = `${pct}%`;
+    }
+
     async function loadDashboard() {
       try {
         const res = await fetch('/api/dashboard?token=' + encodeURIComponent(TOKEN), {
@@ -411,6 +601,8 @@
         sb.className = 'badge ' + (data.status.paused ? 'warn' : (data.status.connected_peers > 0 ? 'ok' : 'off'));
         document.getElementById('pauseBtn').textContent = data.status.paused ? 'Folytatás' : 'Szüneteltetés';
 
+        renderTransfer(data.active_transfer);
+
         const peersEl = document.getElementById('peersList');
         if (!data.peers.length) {
           peersEl.innerHTML = '<div class="empty">Még nem csatlakozott más gép. Telepítsd a másik gépre és add meg a fenti kulcsot!</div>';
@@ -426,6 +618,9 @@
           `).join('');
         }
 
+        if (!editingFolder) {
+          renderFolders(data);
+        }
         renderFiles();
         renderUpdates(data);
 
@@ -446,7 +641,7 @@
     }
 
     loadDashboard();
-    setInterval(loadDashboard, 2500);
+    setInterval(loadDashboard, 1500);
   </script>
 </body>
 </html>

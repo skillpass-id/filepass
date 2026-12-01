@@ -7,6 +7,7 @@ mod auth;
 mod autostart;
 mod config;
 mod engine;
+mod permissions;
 mod places;
 mod protocol;
 mod state;

@@ -1,3 +1,4 @@
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -7,11 +8,14 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use walkdir::WalkDir;
 
-use crate::config::{dashboard_url_file_path, env_file_path};
+use crate::config::{dashboard_url_file_path, env_file_path, permissions_file_path};
 use crate::engine::{DashboardHandle, EngineCommand, EngineStatus};
-use crate::places::open_in_file_manager;
-use crate::state::{EntryState, TrashItem, list_trash_items, restore_from_trash};
+use crate::permissions::{FolderVisibility, normalize_folder_key};
+use crate::places::{open_in_file_manager, reveal_in_file_manager};
+use crate::protocol::TransferProgress;
+use crate::state::{EntryState, TRASH_DIR_NAME, TrashItem, list_trash_items, restore_from_trash, safe_join};
 use crate::updater::{
     CURRENT_VERSION, UpdateStatus, check_updates_status, current_target_triple, install_release_tag,
 };
@@ -43,9 +47,20 @@ struct FileDto {
     path: String,
     size: u64,
     updated_at_ms: u64,
+    local_only: bool,
     synced_peers: usize,
     total_peers: usize,
     missing_peers: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct FolderDto {
+    name: String,
+    file_count: usize,
+    total_bytes: u64,
+    visibility: FolderVisibility,
+    visible_on_peers: Vec<String>,
+    only_local: bool,
 }
 
 #[derive(Serialize)]
@@ -65,8 +80,10 @@ struct DashboardDto {
     device_name: String,
     sync_dir: String,
     app_meta: AppMetaDto,
+    active_transfer: Option<TransferProgress>,
     update: UpdateStatus,
     peers: Vec<PeerDto>,
+    folders: Vec<FolderDto>,
     files: Vec<FileDto>,
     trash: Vec<TrashItem>,
 }
@@ -80,6 +97,24 @@ struct RestoreReq {
 #[derive(Deserialize)]
 struct InstallUpdateReq {
     tag: String,
+}
+
+#[derive(Deserialize)]
+struct SetPermissionReq {
+    folder: String,
+    mode: String,
+    #[serde(default)]
+    allowed_peers: Vec<String>,
+    #[serde(default)]
+    read_only_peers: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct CreateFolderReq {
+    name: String,
+    mode: String,
+    #[serde(default)]
+    allowed_peers: Vec<String>,
 }
 
 pub async fn start_ui_server(dashboard: Arc<DashboardHandle>) -> Result<UiServerInfo> {
@@ -205,6 +240,40 @@ async fn handle_http(
             open_in_file_manager(&dash.cfg.sync_dir);
             write_resp(&mut stream, "200 OK", "application/json", b"{\"ok\":true}").await?;
         }
+        ("POST", "/api/reveal-folder") => {
+            reveal_in_file_manager(&dash.cfg.sync_dir);
+            write_resp(&mut stream, "200 OK", "application/json", b"{\"ok\":true}").await?;
+        }
+        ("POST", "/api/permissions/set") => {
+            let req: SetPermissionReq = serde_json::from_slice(&body)?;
+            let key = normalize_folder_key(&req.folder);
+            let vis = build_visibility(&req.mode, req.allowed_peers, req.read_only_peers);
+            {
+                let mut perms = dash.permissions.write().await;
+                perms.set_rule(&key, vis);
+                if let Ok(path) = permissions_file_path() {
+                    perms.save(&path)?;
+                }
+            }
+            let _ = dash.cmd_tx.try_send(EngineCommand::SyncNow);
+            write_resp(&mut stream, "200 OK", "application/json", b"{\"ok\":true}").await?;
+        }
+        ("POST", "/api/folders/create") => {
+            let req: CreateFolderReq = serde_json::from_slice(&body)?;
+            let key = normalize_folder_key(&req.name);
+            let target = safe_join(&dash.cfg.sync_dir, &key)?;
+            std::fs::create_dir_all(&target)?;
+            let vis = build_visibility(&req.mode, req.allowed_peers, Vec::new());
+            {
+                let mut perms = dash.permissions.write().await;
+                perms.set_rule(&key, vis);
+                if let Ok(path) = permissions_file_path() {
+                    perms.save(&path)?;
+                }
+            }
+            let _ = dash.cmd_tx.try_send(EngineCommand::SyncNow);
+            write_resp(&mut stream, "200 OK", "application/json", b"{\"ok\":true}").await?;
+        }
         ("POST", "/api/trash/restore") => {
             let req: RestoreReq = serde_json::from_slice(&body)?;
             restore_from_trash(&dash.cfg.sync_dir, &req.stamp, &req.rel_path)?;
@@ -265,10 +334,27 @@ async fn handle_http(
     Ok(())
 }
 
+fn build_visibility(
+    mode: &str,
+    allowed_peers: Vec<String>,
+    read_only_peers: Vec<String>,
+) -> FolderVisibility {
+    match mode {
+        "local_only" => FolderVisibility::LocalOnly,
+        "selected_peers" => FolderVisibility::SelectedPeers {
+            allowed_peers,
+            read_only_peers,
+        },
+        _ => FolderVisibility::SharedAll,
+    }
+}
+
 async fn build_dashboard_dto(dash: &DashboardHandle) -> DashboardDto {
     let status = dash.status.borrow().clone();
     let local = dash.local_state.read().await.clone();
     let snaps = dash.peer_snapshots.read().await.clone();
+    let perms = dash.permissions.read().await.clone();
+    let active_transfer = dash.active_transfer.read().await.clone();
     let update = dash.updater.read().await.clone();
 
     let peers: Vec<PeerDto> = snaps
@@ -292,7 +378,30 @@ async fn build_dashboard_dto(dash: &DashboardHandle) -> DashboardDto {
         })
         .collect();
 
-    let total_peers = snaps.len();
+    // Discover folders on disk + rules, and aggregate counts/sizes from local_state.
+    let mut folder_names: BTreeSet<String> = perms.rules.keys().cloned().collect();
+    if dash.cfg.sync_dir.exists() {
+        for entry in WalkDir::new(&dash.cfg.sync_dir)
+            .max_depth(3)
+            .into_iter()
+            .filter_entry(|e| {
+                let name = e.file_name().to_string_lossy();
+                name != TRASH_DIR_NAME && name != ".git"
+            })
+            .filter_map(Result::ok)
+        {
+            if entry.file_type().is_dir()
+                && let Ok(rel) = entry.path().strip_prefix(&dash.cfg.sync_dir)
+            {
+                let norm = normalize_folder_key(&rel.to_string_lossy());
+                if !norm.is_empty() {
+                    folder_names.insert(norm);
+                }
+            }
+        }
+    }
+
+    let mut folder_stats: BTreeMap<String, (usize, u64)> = BTreeMap::new();
     let mut files = Vec::new();
     for (path, entry) in &local.entries {
         if let EntryState::Present {
@@ -302,29 +411,78 @@ async fn build_dashboard_dto(dash: &DashboardHandle) -> DashboardDto {
             ..
         } = entry
         {
-            let mut synced_peers = 0usize;
-            let mut missing_peers = Vec::new();
-            for peer in snaps.values() {
-                let has_match = matches!(
-                    peer.manifest.get(path),
-                    Some(EntryState::Present { sha256: p_hash, .. }) if p_hash == sha256
-                );
-                if has_match {
-                    synced_peers += 1;
-                } else {
-                    missing_peers.push(peer.device_name.clone());
+            if let Some((top, _)) = path.split_once('/') {
+                folder_names.insert(top.to_string());
+                let st = folder_stats.entry(top.to_string()).or_insert((0, 0));
+                st.0 += 1;
+                st.1 += *size;
+            }
+            // Also count nested folder rules accurately
+            for fname in &folder_names {
+                if fname.contains('/') && path.starts_with(&format!("{fname}/")) {
+                    let st = folder_stats.entry(fname.clone()).or_insert((0, 0));
+                    st.0 += 1;
+                    st.1 += *size;
                 }
             }
+
+            let local_only = perms.is_local_only(path);
+            let mut synced_peers = 0usize;
+            let mut total_peers = 0usize;
+            let mut missing_peers = Vec::new();
+
+            if !local_only {
+                for peer in snaps.values() {
+                    if !perms.can_peer_read(path, &peer.endpoint_id) {
+                        continue;
+                    }
+                    total_peers += 1;
+                    let has_match = matches!(
+                        peer.manifest.get(path),
+                        Some(EntryState::Present { sha256: p_hash, .. }) if p_hash == sha256
+                    );
+                    if has_match {
+                        synced_peers += 1;
+                    } else {
+                        missing_peers.push(peer.device_name.clone());
+                    }
+                }
+            }
+
             files.push(FileDto {
                 path: path.clone(),
                 size: *size,
                 updated_at_ms: *updated_at_ms,
+                local_only,
                 synced_peers,
                 total_peers,
                 missing_peers,
             });
         }
     }
+
+    let folders: Vec<FolderDto> = folder_names
+        .into_iter()
+        .map(|name| {
+            let (file_count, total_bytes) = folder_stats.get(&name).copied().unwrap_or((0, 0));
+            let visibility = perms.rule_for_path(&name);
+            let only_local = matches!(visibility, FolderVisibility::LocalOnly);
+            let sample_path = format!("{name}/_");
+            let visible_on_peers = snaps
+                .values()
+                .filter(|p| perms.can_peer_read(&sample_path, &p.endpoint_id))
+                .map(|p| p.device_name.clone())
+                .collect();
+            FolderDto {
+                name,
+                file_count,
+                total_bytes,
+                visibility,
+                visible_on_peers,
+                only_local,
+            }
+        })
+        .collect();
 
     let trash = list_trash_items(&dash.cfg.sync_dir).unwrap_or_default();
     let exe_path = std::env::current_exe()
@@ -347,8 +505,10 @@ async fn build_dashboard_dto(dash: &DashboardHandle) -> DashboardDto {
             exe_path,
             config_path,
         },
+        active_transfer,
         update,
         peers,
+        folders,
         files,
         trash,
     }

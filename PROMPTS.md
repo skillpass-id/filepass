@@ -32,3 +32,8 @@ Ez a fájl dokumentálja a projektet létrehozó és továbbfejlesztő kérések
   - SHA-256 `checksums.txt` ellenőrzés letöltés után, a jelenlegi bináris biztonsági mentése (`~/.config/filepass/versions/`), atomikus bináris csere és automatikus újraindítás.
   - Névjegy és verziótörténet UI felület frissítési és visszaállítási gombokkal, valamint `filepass update` / `filepass versions` CLI parancsok.
 
+## 6. Nagy fájlok (2 GB+) javítása, valós idejű átvitel, mappaszerkezet és jogosultságkezelés (`v0.4.0`)
+- **Diagnosztizált okok (`~/Library/Logs/filepass.log`):** A 20 másodperces teljes munkamenet-időtúllépés megszakította a 2,3 GB-os videó szinkronizálását, tévesen *Offline* státuszra állította a társgépet és 15 másodpercenként újraindította az átvitelt; emellett a macOS `Icon\r` mappa-ikon fájl is a szinkronlistába került.
+- **Javítások:** 1 MiB-os chunkok csomagközi 45s timeouttal, `spawn_blocking` hashelés, `active_peers` duplikáció-védelem, azonnali Online státusz, élő sebesség/előrehaladás csík, `src/permissions.rs` mappaszintű ACL + jogosultsági UI + leírás, `Icon\r` kizárása és `Mutatás Finderben (⌃⌘T)` gomb.
+
+

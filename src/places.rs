@@ -21,6 +21,21 @@ pub fn open_in_file_manager(path: &Path) {
     let _ = Command::new("xdg-open").arg(path).spawn();
 }
 
+pub fn reveal_in_file_manager(path: &Path) {
+    #[cfg(target_os = "macos")]
+    let _ = Command::new("open").args(["-R"]).arg(path).spawn();
+
+    #[cfg(target_os = "windows")]
+    let _ = Command::new("explorer")
+        .arg(format!("/select,{}", path.display()))
+        .spawn();
+
+    #[cfg(target_os = "linux")]
+    let _ = Command::new("xdg-open")
+        .arg(path.parent().unwrap_or(path))
+        .spawn();
+}
+
 pub fn open_url(url: &str) {
     #[cfg(target_os = "macos")]
     let _ = Command::new("open").arg(url).spawn();

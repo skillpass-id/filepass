@@ -2,8 +2,10 @@
 
 Titkosított, peer-to-peer fájlszinkronizáló **helyi hálózaton (LAN mDNS) és interneten keresztül**, egyetlen `.env` szinkronizációs kulccsal, Rustban írva.
 
-## Főbb jellemzők (`v0.3.0`)
+## Főbb jellemzők (`v0.4.0`)
 
+- **Nagy fájlok (2 GB+) stabil átvitele és élő sebességkijelzés:** 1 MiB-os streamelt átvitel, háttérszálas SHA-256 hashelés és valós idejű átviteli csík (`%`, MB/s).
+- **Mappaszerkezet és jogosultságok a felületen:** Minden almappánál beállítható, hogy 🌐 *Közös (minden gép)*, 🔒 *Csak ezen a gépen (Privát)* vagy 👥 *Kiválasztott gépek* lássák (akár *Csak olvasás* joggal).
 - **Automatikus frissítésfigyelő, 1 kattintásos frissítés és visszaállás (rollback):** A program automatikusan ellenőrzi a GitHub Releases kiadásokat, a menüsávban és a webes felületen is jelzi az új verziót, SHA-256 ellenőrzéssel telepít vagy áll vissza bármely korábbi verzióra (`filepass update` / `filepass versions`).
 - **Névjegy és változásnapló:** A helyi UI *Névjegy és verziókezelés* szekciójában minden kiadás változásai és fejlesztői adatai (*SuperSkiller.com ZRt. · Kerek István*) áttekinthetők.
 
