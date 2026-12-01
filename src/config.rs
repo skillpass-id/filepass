@@ -101,6 +101,10 @@ pub fn dashboard_url_file_path() -> Result<PathBuf> {
     Ok(config_dir()?.join("dashboard_url.txt"))
 }
 
+pub fn ui_token_file_path() -> Result<PathBuf> {
+    Ok(config_dir()?.join("ui_token"))
+}
+
 pub fn permissions_file_path() -> Result<PathBuf> {
     Ok(config_dir()?.join("permissions.json"))
 }

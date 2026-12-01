@@ -262,13 +262,23 @@ fn run_versions_cli() -> Result<()> {
 fn run_update_cli(version: Option<String>) -> Result<()> {
     let repo = configured_update_repo();
     let target = version.unwrap_or_else(|| "latest".to_string());
-    println!("FilePass frissítés letöltése ({repo} -> {target})...");
+    println!("FilePass frissítés ellenőrzése ({repo} -> {target})...");
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let installed = rt.block_on(updater::install_release_tag(&repo, &target))?;
-    println!("Sikeresen telepítve: {installed}!");
-    println!("Ha a háttérfolyamat már fut, indítsd újra (vagy válassz frissítést a tálca menüből).");
+    match rt.block_on(updater::install_release_tag(&repo, &target))? {
+        updater::InstallOutcome::AlreadyUpToDate(cur) => {
+            println!("A FilePass már naprakész ({cur}), nincs szükség letöltésre.");
+        }
+        updater::InstallOutcome::Installed(installed) => {
+            println!("Sikeresen telepítve: {installed}!");
+            if autostart::restart_if_installed().unwrap_or(false) {
+                println!("A háttérben futó FilePass szolgáltatás újraindult az új verzióval.");
+            } else {
+                println!("Indítsd újra a `filepass` alkalmazást az új verzió aktiválásához.");
+            }
+        }
+    }
     Ok(())
 }
 

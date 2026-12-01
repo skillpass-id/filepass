@@ -1,5 +1,10 @@
 # FilePass Változásnapló (Changelog)
 
+## v0.4.1
+- **Állandó lokális UI port (`127.0.0.1:47831`) és megőrzött token:** A nyitott böngészőfül újraindítás és frissítés után is automatikusan újracsatlakozik (`🔄 Automatikus újracsatlakozás…`), nincs több `ERR_CONNECTION_REFUSED` véletlenszerű portváltás miatt.
+- **Favicon hitelesítés javítása:** A `/favicon.ico` és `/favicon.svg` token nélkül is `200 OK`-val töltődik be (nincs `401 Unauthorized` a böngészőben).
+- **Okosabb `filepass update`:** A `latest` ellenőrzés nem írja felül a már újabb helyi verziót régebbivel, sikeres telepítés után pedig automatikusan újraindítja a háttérszolgáltatást (`LaunchAgent` / `systemd` / Windows).
+
 ## v0.4.0
 - **Nagy fájlok (2 GB+) gyors és stabil átvitele:** Megszüntetve a 20 másodperces teljes munkamenet-időtúllépés (helyette 1 MiB-os streamelt blokkok és 45 másodperces csomagközi tétlenségi timeout), valamint nem-blokkoló háttér-hashelés és párhuzamos munkamenet-ütközés elleni védelem.
 - **Pontos Online / Offline és élő átviteli csík:** A társgép azonnal Online státuszba vált a kézfogás után, a felület tetején pedig élő előrehaladási csík (`%`, MB/GB, MB/s) mutatja a nagy fájlok küldését/letöltését.

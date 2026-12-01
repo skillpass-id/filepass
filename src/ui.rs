@@ -10,18 +10,21 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use walkdir::WalkDir;
 
-use crate::config::{dashboard_url_file_path, env_file_path, permissions_file_path};
+use crate::config::{dashboard_url_file_path, env_file_path, permissions_file_path, ui_token_file_path};
 use crate::engine::{DashboardHandle, EngineCommand, EngineStatus};
 use crate::permissions::{FolderVisibility, normalize_folder_key};
 use crate::places::{open_in_file_manager, reveal_in_file_manager};
 use crate::protocol::TransferProgress;
 use crate::state::{EntryState, TRASH_DIR_NAME, TrashItem, list_trash_items, restore_from_trash, safe_join};
 use crate::updater::{
-    CURRENT_VERSION, UpdateStatus, check_updates_status, current_target_triple, install_release_tag,
+    CURRENT_VERSION, InstallOutcome, UpdateStatus, check_updates_status, current_target_triple,
+    install_release_tag,
 };
 
 const DASHBOARD_HTML: &str = include_str!("dashboard.html");
 const FAVICON_SVG: &str = include_str!("../assets/favicon.svg");
+const FAVICON_ICO: &[u8] = include_bytes!("../assets/filepass.ico");
+const PREFERRED_UI_PORT: u16 = 47831;
 
 #[allow(dead_code)]
 #[derive(Debug, Clone)]
@@ -117,15 +120,52 @@ struct CreateFolderReq {
     allowed_peers: Vec<String>,
 }
 
-pub async fn start_ui_server(dashboard: Arc<DashboardHandle>) -> Result<UiServerInfo> {
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let port = listener.local_addr()?.port();
+fn load_or_create_ui_token() -> String {
+    if let Ok(path) = ui_token_file_path() {
+        if let Ok(existing) = std::fs::read_to_string(&path) {
+            let trimmed = existing.trim().to_string();
+            if trimmed.len() >= 16 {
+                return trimmed;
+            }
+        }
+        let mut tok_bytes = [0u8; 16];
+        rand::rng().fill_bytes(&mut tok_bytes);
+        let token = hex::encode(tok_bytes);
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(&path, &token);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        }
+        return token;
+    }
     let mut tok_bytes = [0u8; 16];
     rand::rng().fill_bytes(&mut tok_bytes);
-    let token = hex::encode(tok_bytes);
+    hex::encode(tok_bytes)
+}
+
+pub async fn start_ui_server(dashboard: Arc<DashboardHandle>) -> Result<UiServerInfo> {
+    let listener = match TcpListener::bind(("127.0.0.1", PREFERRED_UI_PORT)).await {
+        Ok(l) => l,
+        Err(_) => TcpListener::bind("127.0.0.1:0").await?,
+    };
+    let token = load_or_create_ui_token();
+    start_ui_server_with_listener(dashboard, listener, token, true).await
+}
+
+async fn start_ui_server_with_listener(
+    dashboard: Arc<DashboardHandle>,
+    listener: TcpListener,
+    token: String,
+    write_url_file: bool,
+) -> Result<UiServerInfo> {
+    let port = listener.local_addr()?.port();
     let url = format!("http://127.0.0.1:{port}/?token={token}");
 
-    if let Ok(path) = dashboard_url_file_path() {
+    if write_url_file && let Ok(path) = dashboard_url_file_path() {
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
@@ -183,6 +223,17 @@ async fn handle_http(
     let full_target = parts.next().unwrap_or("/");
 
     let (path, query) = full_target.split_once('?').unwrap_or((full_target, ""));
+
+    // Serve favicons without requiring the auth token so browsers never log 401.
+    if method == "GET" && path == "/favicon.ico" {
+        write_resp(&mut stream, "200 OK", "image/x-icon", FAVICON_ICO).await?;
+        return Ok(());
+    }
+    if method == "GET" && path == "/favicon.svg" {
+        write_resp(&mut stream, "200 OK", "image/svg+xml; charset=utf-8", FAVICON_SVG.as_bytes()).await?;
+        return Ok(());
+    }
+
     let mut header_token: Option<&str> = None;
     let mut content_length: usize = 0;
 
@@ -295,21 +346,27 @@ async fn handle_http(
                 upd.last_error = None;
             }
             match install_release_tag(&dash.cfg.update_repo, &req.tag).await {
-                Ok(installed) => {
+                Ok(outcome) => {
+                    let (installed, restarting) = match outcome {
+                        InstallOutcome::Installed(tag) => (tag, true),
+                        InstallOutcome::AlreadyUpToDate(tag) => (tag, false),
+                    };
                     let payload = serde_json::to_vec(&serde_json::json!({
                         "ok": true,
                         "installed": installed,
-                        "restarting": true
+                        "restarting": restarting
                     }))?;
                     write_resp(&mut stream, "200 OK", "application/json; charset=utf-8", &payload).await?;
 
-                    let flag = Arc::clone(&dash.restart_flag);
-                    let tx = dash.cmd_tx.clone();
-                    tokio::spawn(async move {
-                        tokio::time::sleep(Duration::from_millis(400)).await;
-                        flag.store(true, Ordering::SeqCst);
-                        let _ = tx.send(EngineCommand::Shutdown).await;
-                    });
+                    if restarting {
+                        let flag = Arc::clone(&dash.restart_flag);
+                        let tx = dash.cmd_tx.clone();
+                        tokio::spawn(async move {
+                            tokio::time::sleep(Duration::from_millis(400)).await;
+                            flag.store(true, Ordering::SeqCst);
+                            let _ = tx.send(EngineCommand::Shutdown).await;
+                        });
+                    }
                 }
                 Err(e) => {
                     let msg = format!("{e:#}");
@@ -564,7 +621,19 @@ mod tests {
             available_update: None,
         });
         let dash = Arc::new(DashboardHandle::new(cfg, st_rx, cmd_tx));
-        let info = start_ui_server(dash).await.unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let info = start_ui_server_with_listener(dash, listener, "testtoken12345678".into(), false)
+            .await
+            .unwrap();
+
+        let mut s_fav = TcpStream::connect(("127.0.0.1", info.port)).await.unwrap();
+        s_fav
+            .write_all(b"GET /favicon.ico HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .await
+            .unwrap();
+        let mut out_fav = Vec::new();
+        s_fav.read_to_end(&mut out_fav).await.unwrap();
+        assert!(String::from_utf8_lossy(&out_fav).starts_with("HTTP/1.1 200"));
 
         let mut s1 = TcpStream::connect(("127.0.0.1", info.port)).await.unwrap();
         s1.write_all(b"GET /api/dashboard HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")

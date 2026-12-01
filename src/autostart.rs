@@ -255,3 +255,57 @@ pub fn uninstall_autostart() -> Result<()> {
         Ok(())
     }
 }
+
+pub fn restart_if_installed() -> Result<bool> {
+    #[cfg(target_os = "macos")]
+    {
+        let plist = plist_path()?;
+        if !plist.exists() {
+            return Ok(false);
+        }
+        let target = format!("gui/{}/{}", macos_uid(), MACOS_LABEL);
+        let status = Command::new("launchctl")
+            .args(["kickstart", "-k", &target])
+            .status();
+        if status.is_ok_and(|s| s.success()) {
+            return Ok(true);
+        }
+        install_autostart()?;
+        Ok(true)
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let home = std::env::var("HOME").context("Missing HOME")?;
+        let unit_path = PathBuf::from(home)
+            .join(".config")
+            .join("systemd")
+            .join("user")
+            .join("filepass.service");
+        if !unit_path.exists() {
+            return Ok(false);
+        }
+        let _ = Command::new("systemctl")
+            .args(["--user", "restart", "filepass.service"])
+            .status();
+        Ok(true)
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let vbs = windows_vbs_path()?;
+        if !vbs.exists() {
+            return Ok(false);
+        }
+        let _ = Command::new("taskkill")
+            .args(["/IM", "filepass.exe", "/F"])
+            .output();
+        let _ = Command::new("wscript.exe").arg(&vbs).spawn();
+        Ok(true)
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    {
+        Ok(false)
+    }
+}

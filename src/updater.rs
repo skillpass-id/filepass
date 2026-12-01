@@ -264,10 +264,20 @@ fn backup_current_binary(current_exe: &Path) {
     }
 }
 
+pub enum InstallOutcome {
+    Installed(String),
+    AlreadyUpToDate(String),
+}
+
+pub fn should_skip_latest_install(latest_tag: &str, current_version: &str) -> bool {
+    compare_versions(latest_tag, current_version) != Ordering::Greater
+}
+
 /// Downloads, SHA-256 verifies, and installs the given release tag (or `"latest"`).
-pub async fn install_release_tag(repo: &str, requested_tag: &str) -> Result<String> {
+pub async fn install_release_tag(repo: &str, requested_tag: &str) -> Result<InstallOutcome> {
     let releases = fetch_releases(repo).await?;
-    let target_release = if requested_tag.eq_ignore_ascii_case("latest") {
+    let is_latest = requested_tag.eq_ignore_ascii_case("latest");
+    let target_release = if is_latest {
         releases
             .iter()
             .find(|r| r.has_asset)
@@ -281,6 +291,10 @@ pub async fn install_release_tag(repo: &str, requested_tag: &str) -> Result<Stri
             })
             .with_context(|| format!("Release '{requested_tag}' not found on GitHub"))?
     };
+
+    if is_latest && should_skip_latest_install(&target_release.tag, CURRENT_VERSION) {
+        return Ok(InstallOutcome::AlreadyUpToDate(format!("v{CURRENT_VERSION}")));
+    }
 
     let asset_url = target_release
         .asset_url
@@ -319,7 +333,7 @@ pub async fn install_release_tag(repo: &str, requested_tag: &str) -> Result<Stri
     replace_executable(&extracted_bin, &current_exe)?;
 
     let _ = fs::remove_dir_all(&tmp_dir);
-    Ok(target_release.tag.clone())
+    Ok(InstallOutcome::Installed(target_release.tag.clone()))
 }
 
 fn extract_binary(archive_path: &Path, tmp_dir: &Path) -> Result<PathBuf> {
@@ -416,6 +430,9 @@ mod tests {
         assert_eq!(compare_versions("v0.10.0", "v0.2.0"), Ordering::Greater);
         assert_eq!(compare_versions("v0.3.0", "0.3.0"), Ordering::Equal);
         assert_eq!(compare_versions("v0.1.0", "v0.3.0"), Ordering::Less);
+        assert!(should_skip_latest_install("v0.3.0", "0.4.0"));
+        assert!(should_skip_latest_install("v0.4.0", "0.4.0"));
+        assert!(!should_skip_latest_install("v0.4.1", "0.4.0"));
     }
 
     #[test]

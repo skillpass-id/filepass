@@ -4,6 +4,8 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>FilePass — Állapot, Mappák és Jogosultságok</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+  <link rel="shortcut icon" href="/favicon.ico" />
   <style>
     :root {
       --bg: #0f172a;
@@ -190,6 +192,13 @@
 </head>
 <body>
   <div class="container">
+    <div id="reconnectBanner" class="banner" style="background: rgba(245, 158, 11, 0.16); border-color: #f59e0b;">
+      <div>
+        <strong>🔄 Kapcsolat megszakadt a FilePass háttérfolyamattal</strong>
+        <span class="sub"> (valószínűleg újraindítás vagy frissítés zajlik — automatikus újracsatlakozás…)</span>
+      </div>
+    </div>
+
     <div id="updateBanner" class="banner">
       <div>
         <strong>🎉 Új FilePass verzió érhető el: <span id="bannerVersion">-</span></strong>
@@ -326,13 +335,18 @@
     }
 
     async function postAction(path, body = null) {
-      const res = await fetch(path + '?token=' + encodeURIComponent(TOKEN), {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'X-FilePass-Token': TOKEN },
-        body: body ? JSON.stringify(body) : '{}'
-      });
-      await loadDashboard();
-      return res;
+      try {
+        const res = await fetch(path + '?token=' + encodeURIComponent(TOKEN), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-FilePass-Token': TOKEN },
+          body: body ? JSON.stringify(body) : '{}'
+        });
+        await loadDashboard();
+        return res;
+      } catch (_) {
+        document.getElementById('reconnectBanner').classList.add('visible');
+        return null;
+      }
     }
 
     async function copyKey() {
@@ -378,12 +392,16 @@
       btn.disabled = true;
       btn.textContent = 'Keresés…';
       try {
-        await fetch('/api/updates/check?token=' + encodeURIComponent(TOKEN), {
+        const res = await fetch('/api/updates/check?token=' + encodeURIComponent(TOKEN), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', 'X-FilePass-Token': TOKEN },
           body: '{}'
         });
-        await loadDashboard();
+        if (res.ok) {
+          await loadDashboard();
+        }
+      } catch (_) {
+        document.getElementById('reconnectBanner').classList.add('visible');
       } finally {
         btn.disabled = false;
         btn.textContent = 'Frissítések keresése';
@@ -592,6 +610,7 @@
         if (!res.ok) return;
         const data = await res.json();
         latestData = data;
+        document.getElementById('reconnectBanner').classList.remove('visible');
 
         document.getElementById('deviceName').textContent = data.device_name;
         document.getElementById('syncDir').textContent = data.sync_dir;
@@ -635,8 +654,8 @@
             </div>
           `).join('');
         }
-      } catch (e) {
-        console.error(e);
+      } catch (_) {
+        document.getElementById('reconnectBanner').classList.add('visible');
       }
     }
 
