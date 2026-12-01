@@ -43,9 +43,71 @@ pub struct SyncState {
     pub dirs: BTreeMap<String, DirState>,
     #[serde(default)]
     pub last_synced_hashes: BTreeMap<String, String>,
+    #[serde(default)]
+    pub logical_clock_ms: u64,
 }
 
 impl SyncState {
+    pub fn max_timestamp(&self) -> u64 {
+        let entry_max = self
+            .entries
+            .values()
+            .map(|e| match e {
+                EntryState::Present { updated_at_ms, .. } => *updated_at_ms,
+                EntryState::Deleted { deleted_at_ms } => *deleted_at_ms,
+            })
+            .max()
+            .unwrap_or(0);
+        let dir_max = self
+            .dirs
+            .values()
+            .map(|d| match d {
+                DirState::Present { updated_at_ms } => *updated_at_ms,
+                DirState::Deleted { deleted_at_ms } => *deleted_at_ms,
+            })
+            .max()
+            .unwrap_or(0);
+        self.logical_clock_ms.max(entry_max).max(dir_max)
+    }
+
+    pub fn observe_timestamp(&mut self, ts: u64) {
+        self.logical_clock_ms = self.logical_clock_ms.max(ts);
+    }
+
+    pub fn next_timestamp(&mut self) -> u64 {
+        let ts = now_unix_ms().max(self.max_timestamp().saturating_add(1));
+        self.logical_clock_ms = ts;
+        ts
+    }
+
+    /// Bumps timestamps on a folder and all files inside it so re-sharing beats stale tombstones.
+    pub fn bump_folder_timestamps(&mut self, folder: &str) -> bool {
+        let key = crate::permissions::normalize_folder_key(folder);
+        if key.is_empty() {
+            return false;
+        }
+        let ts = self.next_timestamp();
+        let prefix = format!("{key}/");
+        let mut updated = false;
+        for (dir, d_state) in &mut self.dirs {
+            if (dir == &key || dir.starts_with(&prefix))
+                && let DirState::Present { updated_at_ms } = d_state
+            {
+                *updated_at_ms = ts;
+                updated = true;
+            }
+        }
+        for (path, f_state) in &mut self.entries {
+            if path.starts_with(&prefix)
+                && let EntryState::Present { updated_at_ms, .. } = f_state
+            {
+                *updated_at_ms = ts;
+                updated = true;
+            }
+        }
+        updated
+    }
+
     pub fn load(path: &Path) -> Result<Self> {
         if !path.exists() {
             return Ok(Self::default());
@@ -168,7 +230,7 @@ pub fn hash_file(path: &Path) -> Result<String> {
     let mut file = fs::File::open(path)
         .with_context(|| format!("Failed to open {} for hashing", path.display()))?;
     let mut hasher = Sha256::new();
-    let mut buf = [0u8; 64 * 1024];
+    let mut buf = vec![0u8; 1024 * 1024];
     loop {
         let n = file.read(&mut buf)?;
         if n == 0 {
@@ -216,6 +278,7 @@ pub fn reconcile_local_dir(sync_dir: &Path, state: &mut SyncState) -> Result<boo
 
     let ignore = IgnoreRules::load(sync_dir);
     let now = now_unix_ms();
+    let effective_now = now.max(state.max_timestamp().saturating_add(1));
     let mut seen = BTreeSet::new();
     let mut seen_dirs = BTreeSet::new();
     let mut changed = false;
@@ -236,9 +299,12 @@ pub fn reconcile_local_dir(sync_dir: &Path, state: &mut SyncState) -> Result<boo
             if !rel.is_empty() && !ignore.matches(&rel) {
                 seen_dirs.insert(rel.clone());
                 if !matches!(state.dirs.get(&rel), Some(DirState::Present { .. })) {
-                    state
-                        .dirs
-                        .insert(rel, DirState::Present { updated_at_ms: now });
+                    state.dirs.insert(
+                        rel,
+                        DirState::Present {
+                            updated_at_ms: effective_now,
+                        },
+                    );
                     changed = true;
                 }
             }
@@ -286,11 +352,12 @@ pub fn reconcile_local_dir(sync_dir: &Path, state: &mut SyncState) -> Result<boo
             },
             _ => {
                 changed = true;
+                let ts = effective_now.max(modified_ms);
                 EntryState::Present {
                     size,
                     modified_ms,
                     sha256,
-                    updated_at_ms: now.max(modified_ms),
+                    updated_at_ms: ts,
                 }
             }
         };
@@ -303,7 +370,12 @@ pub fn reconcile_local_dir(sync_dir: &Path, state: &mut SyncState) -> Result<boo
         if !seen.contains(&key)
             && matches!(state.entries.get(&key), Some(EntryState::Present { .. }))
         {
-            state.entries.insert(key, EntryState::Deleted { deleted_at_ms: now });
+            state.entries.insert(
+                key,
+                EntryState::Deleted {
+                    deleted_at_ms: effective_now,
+                },
+            );
             changed = true;
         }
     }
@@ -314,9 +386,20 @@ pub fn reconcile_local_dir(sync_dir: &Path, state: &mut SyncState) -> Result<boo
         if !seen_dirs.contains(&key)
             && matches!(state.dirs.get(&key), Some(DirState::Present { .. }))
         {
-            state.dirs.insert(key, DirState::Deleted { deleted_at_ms: now });
+            state.dirs.insert(
+                key,
+                DirState::Deleted {
+                    deleted_at_ms: effective_now,
+                },
+            );
             changed = true;
         }
+    }
+
+    if changed {
+        state.observe_timestamp(effective_now);
+        let m = state.max_timestamp();
+        state.observe_timestamp(m);
     }
 
     // Prune very old tombstones to keep state compact.
@@ -814,5 +897,41 @@ mod tests {
         let plan = compute_sync_plan(&local, &remote);
         assert_eq!(plan.create_dirs, vec!["new_dir"]);
         assert_eq!(plan.remove_dirs, vec![("old_dir".into(), 200)]);
+    }
+
+    #[test]
+    fn reconcile_advances_logical_clock_past_future_peer_timestamps() {
+        let dir = temp_dir("hlc_clock_skew");
+        fs::create_dir_all(dir.join("old")).unwrap();
+        fs::write(dir.join("old/video.mp4"), b"big-data").unwrap();
+
+        let mut state = SyncState::default();
+        assert!(reconcile_local_dir(&dir, &mut state).unwrap());
+
+        // Simulate receiving a manifest from a peer whose clock is +10 minutes ahead.
+        let future_ts = now_unix_ms() + 600_000;
+        state.observe_timestamp(future_ts);
+
+        // Now rename the folder locally even though wall clock is 10 min behind peer's timestamp.
+        fs::rename(dir.join("old"), dir.join("renamed")).unwrap();
+        assert!(reconcile_local_dir(&dir, &mut state).unwrap());
+
+        let old_del = match state.dirs.get("old") {
+            Some(DirState::Deleted { deleted_at_ms }) => *deleted_at_ms,
+            other => panic!("Expected Deleted dir tombstone for old, got {other:?}"),
+        };
+        let new_upd = match state.dirs.get("renamed") {
+            Some(DirState::Present { updated_at_ms }) => *updated_at_ms,
+            other => panic!("Expected Present dir for renamed, got {other:?}"),
+        };
+        let moved_upd = match state.entries.get("renamed/video.mp4") {
+            Some(EntryState::Present { updated_at_ms, .. }) => *updated_at_ms,
+            other => panic!("Expected Present file in renamed/, got {other:?}"),
+        };
+        assert!(old_del > future_ts);
+        assert!(new_upd > future_ts);
+        assert!(moved_upd > future_ts);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -1,9 +1,11 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+
+use crate::state::{now_unix_ms, should_ignore};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(tag = "mode", rename_all = "snake_case")]
@@ -21,10 +23,20 @@ pub enum FolderVisibility {
     },
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FolderScopeUpdate {
+    pub mode: String,
+    #[serde(default)]
+    pub allowed_peers: Vec<String>,
+    pub updated_at_ms: u64,
+}
+
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct FolderPermissions {
     #[serde(default)]
     pub rules: BTreeMap<String, FolderVisibility>,
+    #[serde(default)]
+    pub rule_updated_at_ms: BTreeMap<String, u64>,
 }
 
 pub fn normalize_folder_key(raw: &str) -> String {
@@ -55,6 +67,18 @@ impl FolderPermissions {
             })
             .collect();
         parsed.rules = normalized;
+        parsed.rule_updated_at_ms = parsed
+            .rule_updated_at_ms
+            .into_iter()
+            .filter_map(|(k, ts)| {
+                let norm = normalize_folder_key(&k);
+                if norm.is_empty() {
+                    None
+                } else {
+                    Some((norm, ts))
+                }
+            })
+            .collect();
         Ok(parsed)
     }
 
@@ -69,7 +93,17 @@ impl FolderPermissions {
         Ok(())
     }
 
+    fn next_rule_timestamp(&self) -> u64 {
+        let max_ts = self.rule_updated_at_ms.values().copied().max().unwrap_or(0);
+        now_unix_ms().max(max_ts.saturating_add(1))
+    }
+
     pub fn set_rule(&mut self, folder: &str, visibility: FolderVisibility) {
+        let ts = self.next_rule_timestamp();
+        self.set_rule_at(folder, visibility, ts);
+    }
+
+    pub fn set_rule_at(&mut self, folder: &str, visibility: FolderVisibility, ts_ms: u64) {
         let key = normalize_folder_key(folder);
         if key.is_empty() {
             return;
@@ -77,7 +111,36 @@ impl FolderPermissions {
         if visibility == FolderVisibility::SharedAll {
             self.rules.remove(&key);
         } else {
-            self.rules.insert(key, visibility);
+            self.rules.insert(key.clone(), visibility);
+        }
+        self.rule_updated_at_ms.insert(key, ts_ms);
+    }
+
+    /// Moves exact and child rules matching `old_folder` to `new_folder` with fresh timestamps.
+    pub fn rename_folder_rule(&mut self, old_folder: &str, new_folder: &str) {
+        let old_key = normalize_folder_key(old_folder);
+        let new_key = normalize_folder_key(new_folder);
+        if old_key.is_empty() || new_key.is_empty() || old_key == new_key {
+            return;
+        }
+        let prefix = format!("{old_key}/");
+        let matching_rules: Vec<(String, FolderVisibility)> = self
+            .rules
+            .iter()
+            .filter(|(k, _)| *k == &old_key || k.starts_with(&prefix))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+
+        for (k, vis) in matching_rules {
+            self.rules.remove(&k);
+            self.rule_updated_at_ms.remove(&k);
+            let mapped = if k == old_key {
+                new_key.clone()
+            } else {
+                let suffix = k.strip_prefix(&prefix).unwrap_or("");
+                format!("{new_key}/{suffix}")
+            };
+            self.set_rule(&mapped, vis);
         }
     }
 
@@ -151,6 +214,107 @@ impl FolderPermissions {
         }
         out
     }
+
+    /// Returns timestamped LWW folder permission updates relevant to `peer_id`.
+    pub fn scope_updates_for_peer(
+        &self,
+        self_id: &str,
+        peer_id: &str,
+    ) -> BTreeMap<String, FolderScopeUpdate> {
+        let keys: BTreeSet<&String> = self
+            .rules
+            .keys()
+            .chain(self.rule_updated_at_ms.keys())
+            .collect();
+        let mut out = BTreeMap::new();
+        for k in keys {
+            let ts = self.rule_updated_at_ms.get(k).copied().unwrap_or(1);
+            match self.rules.get(k) {
+                Some(FolderVisibility::LocalOnly) => continue,
+                Some(FolderVisibility::SelectedPeers { allowed_peers, .. }) => {
+                    if allowed_peers.iter().any(|p| p == peer_id) {
+                        let mut peer_allowed = Vec::with_capacity(allowed_peers.len());
+                        if !self_id.is_empty() {
+                            peer_allowed.push(self_id.to_string());
+                        }
+                        for p in allowed_peers {
+                            if p != peer_id && p != self_id {
+                                peer_allowed.push(p.clone());
+                            }
+                        }
+                        if !peer_allowed.is_empty() {
+                            out.insert(
+                                k.clone(),
+                                FolderScopeUpdate {
+                                    mode: "selected_peers".to_string(),
+                                    allowed_peers: peer_allowed,
+                                    updated_at_ms: ts,
+                                },
+                            );
+                        }
+                    }
+                }
+                None | Some(FolderVisibility::SharedAll) => {
+                    if self.rule_updated_at_ms.contains_key(k) {
+                        out.insert(
+                            k.clone(),
+                            FolderScopeUpdate {
+                                mode: "shared_all".to_string(),
+                                allowed_peers: Vec::new(),
+                                updated_at_ms: ts,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Applies incoming timestamped permission updates, never overriding local `LocalOnly` folders.
+    pub fn apply_scope_updates(
+        &mut self,
+        self_id: &str,
+        updates: &BTreeMap<String, FolderScopeUpdate>,
+    ) -> bool {
+        let mut changed = false;
+        for (folder, upd) in updates {
+            let key = normalize_folder_key(folder);
+            if key.is_empty() || should_ignore(&key) {
+                continue;
+            }
+            if matches!(self.rules.get(&key), Some(FolderVisibility::LocalOnly)) {
+                continue;
+            }
+            let local_ts = self.rule_updated_at_ms.get(&key).copied().unwrap_or(0);
+            if upd.updated_at_ms > local_ts {
+                if upd.mode == "shared_all" {
+                    self.rules.remove(&key);
+                    self.rule_updated_at_ms.insert(key, upd.updated_at_ms);
+                    changed = true;
+                } else if upd.mode == "selected_peers" {
+                    let clean: Vec<String> = upd
+                        .allowed_peers
+                        .iter()
+                        .filter(|p| !p.is_empty() && p.as_str() != self_id)
+                        .cloned()
+                        .collect();
+                    if !clean.is_empty() {
+                        self.rules.insert(
+                            key.clone(),
+                            FolderVisibility::SelectedPeers {
+                                allowed_peers: clean,
+                                read_only_peers: Vec::new(),
+                            },
+                        );
+                        self.rule_updated_at_ms.insert(key, upd.updated_at_ms);
+                        changed = true;
+                    }
+                }
+            }
+        }
+        changed
+    }
 }
 
 #[cfg(test)]
@@ -195,5 +359,40 @@ mod tests {
         assert_eq!(scopes_a.get("partner-only").unwrap(), &vec!["selfID", "peerB"]);
         assert_eq!(scopes_a.get("privat/shared-sub").unwrap(), &vec!["selfID"]);
         assert!(perms.scopes_for_peer("selfID", "peerC").is_empty());
+
+        // Switching a restricted folder back to SharedAll emits an explicit LWW scope update
+        // that overrides the previous SelectedPeers rule without ever touching LocalOnly.
+        let updates_before = perms.scope_updates_for_peer("selfID", "peerA");
+        assert_eq!(updates_before.get("partner-only").unwrap().mode, "selected_peers");
+        assert!(!updates_before.contains_key("privat"));
+
+        let mut peer_perms = FolderPermissions::default();
+        assert!(peer_perms.apply_scope_updates("peerA", &updates_before));
+        assert!(!peer_perms.can_peer_read("partner-only/a.txt", "peerC"));
+
+        // Local privacy on peer is never overridden even if a remote peer tries to push updates.
+        peer_perms.set_rule("my-local", FolderVisibility::LocalOnly);
+        let mut spoofed = BTreeMap::new();
+        spoofed.insert(
+            "my-local".into(),
+            FolderScopeUpdate {
+                mode: "shared_all".into(),
+                allowed_peers: vec![],
+                updated_at_ms: u64::MAX - 1,
+            },
+        );
+        assert!(!peer_perms.apply_scope_updates("peerA", &spoofed));
+        assert!(peer_perms.is_local_only("my-local/x.txt"));
+
+        perms.set_rule("partner-only", FolderVisibility::SharedAll);
+        let updates_after = perms.scope_updates_for_peer("selfID", "peerA");
+        assert_eq!(updates_after.get("partner-only").unwrap().mode, "shared_all");
+        assert!(peer_perms.apply_scope_updates("peerA", &updates_after));
+        assert!(peer_perms.can_peer_read("partner-only/a.txt", "peerC"));
+
+        perms.rename_folder_rule("privat", "privat-uj");
+        assert!(!perms.is_local_only("privat/video.mp4"));
+        assert!(perms.is_local_only("privat-uj/video.mp4"));
+        assert!(!perms.can_peer_read("privat-uj/shared-sub/doc.pdf", "peerB"));
     }
 }

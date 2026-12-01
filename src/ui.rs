@@ -1,23 +1,27 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context, Result, bail};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use walkdir::WalkDir;
 
-use crate::config::{dashboard_url_file_path, env_file_path, permissions_file_path, ui_token_file_path};
+use crate::config::{
+    dashboard_url_file_path, env_file_path, permissions_file_path, state_file_path,
+    ui_token_file_path,
+};
 use crate::engine::{DashboardHandle, EngineCommand, EngineStatus};
-use crate::permissions::{FolderVisibility, normalize_folder_key};
+use crate::permissions::{FolderPermissions, FolderVisibility, normalize_folder_key};
 use crate::places::{open_in_file_manager, reveal_in_file_manager};
 use crate::protocol::TransferProgress;
 use crate::state::{
-    EntryState, PARTIAL_DIR_NAME, TRASH_DIR_NAME, TrashItem, list_trash_items, restore_from_trash,
-    safe_join,
+    EntryState, PARTIAL_DIR_NAME, SyncState, TRASH_DIR_NAME, TrashItem, list_trash_items,
+    restore_from_trash, safe_join,
 };
 use crate::updater::{
     CURRENT_VERSION, InstallOutcome, UpdateStatus, check_updates_status, current_target_triple,
@@ -121,6 +125,43 @@ struct CreateFolderReq {
     mode: String,
     #[serde(default)]
     allowed_peers: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct RenameFolderReq {
+    old_name: String,
+    new_name: String,
+}
+
+fn rename_folder_sync(
+    sync_dir: &Path,
+    perms: &mut FolderPermissions,
+    old_name: &str,
+    new_name: &str,
+) -> Result<()> {
+    let old_key = normalize_folder_key(old_name);
+    let new_key = normalize_folder_key(new_name);
+    if old_key.is_empty() || new_key.is_empty() {
+        bail!("Érvénytelen mappanév");
+    }
+    if old_key == new_key {
+        return Ok(());
+    }
+    let old_disk = safe_join(sync_dir, &old_key)?;
+    let new_disk = safe_join(sync_dir, &new_key)?;
+    if !old_disk.is_dir() {
+        bail!("A forrásmappa nem található: {old_key}");
+    }
+    if new_disk.exists() {
+        bail!("Már létezik ilyen nevű mappa vagy fájl: {new_key}");
+    }
+    if let Some(parent) = new_disk.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::rename(&old_disk, &new_disk)
+        .with_context(|| format!("Nem sikerült átnevezni: {old_key} -> {new_key}"))?;
+    perms.rename_folder_rule(&old_key, &new_key);
+    Ok(())
 }
 
 fn load_or_create_ui_token() -> String {
@@ -308,11 +349,24 @@ async fn handle_http(
             let req: SetPermissionReq = serde_json::from_slice(&body)?;
             let key = normalize_folder_key(&req.folder);
             let vis = build_visibility(&req.mode, req.allowed_peers, req.read_only_peers);
+            let widened = !matches!(vis, FolderVisibility::LocalOnly);
             {
                 let mut perms = dash.permissions.write().await;
                 perms.set_rule(&key, vis);
                 if let Ok(path) = permissions_file_path() {
                     perms.save(&path)?;
+                }
+            }
+            if widened {
+                let mut st = state_file_path()
+                    .ok()
+                    .and_then(|p| SyncState::load(&p).ok())
+                    .unwrap_or_else(|| dash.local_state.try_read().map(|g| g.clone()).unwrap_or_default());
+                if st.bump_folder_timestamps(&key) {
+                    if let Ok(path) = state_file_path() {
+                        let _ = st.save(&path);
+                    }
+                    *dash.local_state.write().await = st;
                 }
             }
             let _ = dash.cmd_tx.try_send(EngineCommand::SyncNow);
@@ -333,6 +387,32 @@ async fn handle_http(
             }
             let _ = dash.cmd_tx.try_send(EngineCommand::SyncNow);
             write_resp(&mut stream, "200 OK", "application/json", b"{\"ok\":true}").await?;
+        }
+        ("POST", "/api/folders/rename") => {
+            let req: RenameFolderReq = serde_json::from_slice(&body)?;
+            let res = {
+                let mut perms = dash.permissions.write().await;
+                let r = rename_folder_sync(&dash.cfg.sync_dir, &mut perms, &req.old_name, &req.new_name);
+                if r.is_ok()
+                    && let Ok(path) = permissions_file_path()
+                {
+                    let _ = perms.save(&path);
+                }
+                r
+            };
+            match res {
+                Ok(()) => {
+                    let _ = dash.cmd_tx.try_send(EngineCommand::SyncNow);
+                    write_resp(&mut stream, "200 OK", "application/json", b"{\"ok\":true}").await?;
+                }
+                Err(e) => {
+                    let payload = serde_json::to_vec(&serde_json::json!({
+                        "ok": false,
+                        "error": format!("{e:#}")
+                    }))?;
+                    write_resp(&mut stream, "400 Bad Request", "application/json; charset=utf-8", &payload).await?;
+                }
+            }
         }
         ("POST", "/api/trash/restore") => {
             let req: RestoreReq = serde_json::from_slice(&body)?;
@@ -673,6 +753,34 @@ mod tests {
         assert!(resp2.starts_with("HTTP/1.1 200"));
         assert!(resp2.contains("ui-test"));
         assert!(resp2.contains("SuperSkiller.com ZRt."));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rename_folder_sync_moves_dir_and_permission_rule() {
+        let dir = std::env::temp_dir().join(format!("filepass_rename_ui_{}", crate::state::now_unix_ms()));
+        std::fs::create_dir_all(dir.join("old_box")).unwrap();
+        std::fs::write(dir.join("old_box/file.txt"), b"ok").unwrap();
+
+        let mut perms = FolderPermissions::default();
+        perms.set_rule(
+            "old_box",
+            FolderVisibility::SelectedPeers {
+                allowed_peers: vec!["peer1".into()],
+                read_only_peers: vec![],
+            },
+        );
+
+        rename_folder_sync(&dir, &mut perms, "old_box", "new_box").unwrap();
+        assert!(!dir.join("old_box").exists());
+        assert_eq!(std::fs::read(dir.join("new_box/file.txt")).unwrap(), b"ok");
+        assert!(perms.can_peer_read("new_box/file.txt", "peer1"));
+        assert!(perms.can_peer_read("old_box/file.txt", "peer1") == false || !perms.rules.contains_key("old_box"));
+
+        // Renaming onto existing folder returns clear error.
+        std::fs::create_dir_all(dir.join("existing")).unwrap();
+        assert!(rename_folder_sync(&dir, &mut perms, "new_box", "existing").is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -10,6 +10,7 @@ use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::RwLock;
 
+use crate::permissions::FolderScopeUpdate;
 use crate::state::{DirState, EntryState, PARTIAL_DIR_NAME, hash_file, safe_join};
 
 pub const ALPN: &[u8] = b"filepass/sync/1";
@@ -63,6 +64,8 @@ pub enum ControlMsg {
         dirs: BTreeMap<String, DirState>,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         folder_scopes: BTreeMap<String, Vec<String>>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        folder_scope_updates: BTreeMap<String, FolderScopeUpdate>,
     },
     RequestFile {
         path: String,

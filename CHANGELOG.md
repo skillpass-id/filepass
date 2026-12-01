@@ -1,5 +1,10 @@
 # FilePass Változásnapló (Changelog)
 
+## v0.5.1
+- **Óraeltérés-biztos logikai óra (Hybrid Logical Clock / HLC):** Ha több gép között több másodperces vagy perces rendszeróra-eltérés van, az átnevezett mappák, áthelyezett fájlok és törlések akkor is mindig szigorúan frissebb időbélyeget kapnak (`logical_clock_ms`), így a többi gép sosem írja felül vagy kukázza vissza tévesen a friss módosításokat.
+- **Módosított mappajogosultságok élő szinkronizálása (`FolderScopeUpdate`):** Ha egy korábban korlátozott (`1-az-1` vagy *Kiválasztott gépek*) mappát átállítasz *Közös (minden gép)* vagy más partner-listára, az új beállítás automatikusan továbbterjed a többi gépre (és a mappa tartalmának időbélyegét is frissíti, hogy azonnal megjelenjen).
+- **Mappa átnevezése közvetlenül a webes felületről (`✏️ Átnevezés`):** A mappakártyákról is biztonságosan átnevezhető bármelyik almappa (a jogosultsági szabályt is automatikusan átköltöztetve), az azonnali helyi mozgatás pedig `(méret + módosítási idő)` egyezéskor kihagyja a felesleges több gigabájtos újra-hashelést.
+
 ## v0.5.0
 - **Dropbox-stílusú folytatható streamelt nagyfájl-átvitel (2 GB+):** A megszakadt nagy fájlok részletei megmaradnak a `.filepass-partial/<sha256>.part` tárolóban, így újracsatlakozáskor pontosan onnan folytatódik a letöltés (`RequestFileFrom` + átviteli csík folytatási jelzéssel), nem nulláról.
 - **Visszafelé kompatibilis 256 KiB-os drót-blokkméret (`WIRE_CHUNK_LEN`):** Kijavítva a `v0.3.0` és `v0.4.x` közötti csomagméret-inkompatibilitás, ami nagy fájloknál `closed by peer: 0` hibát okozott vegyes verziójú gépek között.

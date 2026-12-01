@@ -412,6 +412,24 @@
       await postAction('/api/permissions/set', { folder: folderName, mode, allowed_peers: [], read_only_peers: [] });
     }
 
+    async function renameFolder(idx) {
+      if (!latestData || !latestData.folders || !latestData.folders[idx]) return;
+      const folder = latestData.folders[idx];
+      const raw = prompt(`Add meg a(z) "${folder.name}" mappa új nevét:`, folder.name);
+      if (!raw) return;
+      const newName = raw.replace(/[\\/]+/g, '/').replace(/^\/+|\/+$/g, '').trim();
+      if (!newName || newName === folder.name) return;
+      const res = await postAction('/api/folders/rename', { old_name: folder.name, new_name: newName });
+      if (res && !res.ok) {
+        try {
+          const err = await res.json();
+          alert('Átnevezési hiba: ' + (err.error || res.statusText));
+        } catch (_) {
+          alert('Átnevezési hiba: ' + res.statusText);
+        }
+      }
+    }
+
     async function saveSelectedPeers(folderName, idx) {
       const checks = document.querySelectorAll(`.peer-allow-${idx}:checked`);
       const roChecks = document.querySelectorAll(`.peer-ro-${idx}:checked`);
@@ -532,6 +550,7 @@
               <div style="margin-top: 4px;">${badge}</div>
             </div>
             <div class="folder-controls">
+              <button onclick="renameFolder(${idx})">✏️ Átnevezés</button>
               <select onchange="setFolderMode('${escapeHtml(f.name)}', this.value)">
                 <option value="shared_all" ${mode === 'shared_all' ? 'selected' : ''}>🌐 Közös (minden gép)</option>
                 <option value="local_only" ${mode === 'local_only' ? 'selected' : ''}>🔒 Csak ezen a gépen</option>

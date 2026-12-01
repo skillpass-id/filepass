@@ -44,4 +44,10 @@ Ez a fájl dokumentálja a projektet létrehozó és továbbfejlesztő kérések
   - **Tartalomalapú (SHA-256) helyi áthelyezés és üres mappák szinkronja (`DirState`):** Átnevezett mappáknál a nagy fájlokat hálózati forgalom nélkül helyben mozgatja át és törli a kiürült régi mappát.
   - **1 kattintásos `🤝 1-az-1 csere mappa` + automatikus jogosultság-tükrözés (`scopes_for_peer`):** A felületen létrehozott kétfős mappa a partner gépen is zárt marad harmadik felek elől.
 
+## 8. Óraeltérés-biztos szinkron (HLC), jogosultság-változás terjesztés és UI mappaátnevezés (`v0.5.1`)
+- **Diagnosztizált okok (`state.json`, `peer_snapshots.json`, `filepass.log`):**
+  1. Több gép közötti rendszeróra-eltérés (~2,5 perc `Istvan-MacBook-Air` és `Kerek-Mac-Studio` között) miatt egy mappaátnevezés/fájlmozgatás időbélyege régebbinek tűnt a társgépek tombstone/bejegyzés-idejénél, így a módosítás nem érvényesült vagy visszakerült.
+  2. A korábban `selected_peers` módba zárt mappák későbbi módosításai (pl. `shared_all`-ra váltás) nem frissítették a partner gépen tárolt `permissions.json` szabályt.
+- **Javítások (`v0.5.1`):** HLC logikai óra (`logical_clock_ms`) a [src/state.rs](file:///Users/everengine/Documents/AI/AIBootcamp/database/filepass/src/state.rs)-ben, időbélyegzett `FolderScopeUpdate` szinkron és `bump_folder_timestamps`, gyorsított `modified_ms`-ellenőrzött helyi mozgatás, valamint `✏️ Átnevezés` gomb + `POST /api/folders/rename` a felületen.
+
 
