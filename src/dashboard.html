@@ -262,6 +262,7 @@
       <div class="guide-box">
         <div><strong>🌐 Közös (Minden gép)</strong><br><span class="sub">Minden azonos kulccsal csatlakoztatott gépre szinkronizálódik (gyökérszinten lévő fájlok is).</span></div>
         <div><strong>🔒 Csak ezen a gépen (Privát)</strong><br><span class="sub">Csak ezen a gépen marad meg — egyetlen társgép sem látja és nem tölti le.</span></div>
+        <div><strong>🤝 1-az-1 csere mappa</strong><br><span class="sub">Csak ez a gép és egyetlen kiválasztott társgép látja — a másik gépen is automatikusan zárt marad a többiek elől.</span></div>
         <div><strong>👥 Kiválasztott gépek</strong><br><span class="sub">Csak az általad bepipált partnerekkel szinkronizálódik (választható „Csak olvasás” móddal).</span></div>
       </div>
 
@@ -357,10 +358,48 @@
 
     async function createFolder() {
       const name = document.getElementById('newFolderName').value.trim();
-      const mode = document.getElementById('newFolderMode').value;
+      const rawMode = document.getElementById('newFolderMode').value;
       if (!name) return;
-      await postAction('/api/folders/create', { name, mode, allowed_peers: [] });
+      let mode = rawMode;
+      let allowed_peers = [];
+      if (rawMode.startsWith('peer:')) {
+        mode = 'selected_peers';
+        allowed_peers = [rawMode.slice(5)];
+      }
+      await postAction('/api/folders/create', { name, mode, allowed_peers });
       document.getElementById('newFolderName').value = '';
+    }
+
+    async function createOneOnOneFolder(peerIdx) {
+      if (!latestData || !latestData.peers || !latestData.peers[peerIdx]) return;
+      const peer = latestData.peers[peerIdx];
+      const suggested = 'Csere - ' + peer.device_name.replace(/[\\/]+/g, '-').trim();
+      const raw = prompt(`Add meg az 1-az-1 csere mappa nevét (csak ${latestData.device_name} és ${peer.device_name} között lesz szinkronizálva):`, suggested);
+      if (!raw) return;
+      const name = raw.replace(/[\\/]+/g, '-').trim();
+      if (!name) return;
+      await postAction('/api/folders/create', {
+        name,
+        mode: 'selected_peers',
+        allowed_peers: [peer.endpoint_id]
+      });
+    }
+
+    function updateNewFolderModes(data) {
+      const sel = document.getElementById('newFolderMode');
+      if (!sel) return;
+      const prev = sel.value;
+      const opts = [
+        '<option value="shared_all">🌐 Közös (minden gép)</option>',
+        '<option value="local_only">🔒 Csak ezen a gépen</option>'
+      ];
+      for (const p of (data.peers || [])) {
+        opts.push(`<option value="peer:${escapeHtml(p.endpoint_id)}">🤝 Csak ketten: ${escapeHtml(p.device_name)}</option>`);
+      }
+      sel.innerHTML = opts.join('');
+      if (Array.from(sel.options).some(o => o.value === prev)) {
+        sel.value = prev;
+      }
     }
 
     async function setFolderMode(folderName, mode) {
@@ -446,12 +485,18 @@
       }
       el.innerHTML = data.folders.map((f, idx) => {
         const mode = f.visibility.mode || 'shared_all';
-        let badge = '<span class="badge ok">🌐 Közös (Minden gép)</span>';
+        let badge = '<span class="badge ok">🌐 Minden csatlakozott gép</span>';
         if (mode === 'local_only') {
-          badge = '<span class="badge priv">🔒 Csak ezen a gépen</span>';
+          badge = `<span class="badge priv">🔒 Csak ez a gép (${escapeHtml(data.device_name)})</span>`;
         } else if (mode === 'selected_peers') {
+          const allowed = f.visibility.allowed_peers || [];
           const names = f.visible_on_peers.length ? f.visible_on_peers.join(', ') : 'nincs kiválasztott társ';
-          badge = `<span class="badge info">👥 Kiválasztott gépek (${escapeHtml(names)})</span>`;
+          if (allowed.length === 1) {
+            badge = `<span class="badge info">🤝 Csak ketten: ${escapeHtml(data.device_name)} ↔ ${escapeHtml(names)}</span>`;
+          } else {
+            const peerSuffix = f.visible_on_peers.length ? ', ' + escapeHtml(names) : ' (nincs kiválasztott társ)';
+            badge = `<span class="badge info">👥 Csak ezek a gépek: ${escapeHtml(data.device_name)}${peerSuffix}</span>`;
+          }
         }
 
         const isEditingPeers = (mode === 'selected_peers' || editingFolder === f.name);
@@ -597,7 +642,8 @@
       el.classList.add('visible');
       const pct = tr.total_bytes > 0 ? Math.min(100, Math.round((tr.bytes_done / tr.total_bytes) * 100)) : 0;
       const dir = tr.direction === 'upload' ? '⬆️ Küldés' : '⬇️ Letöltés';
-      document.getElementById('transferLabel').textContent = `${dir}: ${tr.file_path} (${tr.peer_name})`;
+      const resumeNote = tr.resumed_from_bytes > 0 ? ` · folytatás ${fmtBytes(tr.resumed_from_bytes)}-tól` : '';
+      document.getElementById('transferLabel').textContent = `${dir}: ${tr.file_path} (${tr.peer_name}${resumeNote})`;
       document.getElementById('transferStats').textContent = `${pct}% · ${fmtBytes(tr.bytes_done)} / ${fmtBytes(tr.total_bytes)} · ${fmtBytes(tr.speed_bps)}/s`;
       document.getElementById('transferBar').style.width = `${pct}%`;
     }
@@ -621,18 +667,22 @@
         document.getElementById('pauseBtn').textContent = data.status.paused ? 'Folytatás' : 'Szüneteltetés';
 
         renderTransfer(data.active_transfer);
+        updateNewFolderModes(data);
 
         const peersEl = document.getElementById('peersList');
         if (!data.peers.length) {
           peersEl.innerHTML = '<div class="empty">Még nem csatlakozott más gép. Telepítsd a másik gépre és add meg a fenti kulcsot!</div>';
         } else {
-          peersEl.innerHTML = data.peers.map(p => `
+          peersEl.innerHTML = data.peers.map((p, idx) => `
             <div class="peer-card">
               <div>
                 <strong>${escapeHtml(p.device_name)}</strong>
                 <span class="sub"> · <code>${escapeHtml(p.short_id)}</code> · ${p.file_count} fájl</span>
               </div>
-              <div>${connBadge(p)}</div>
+              <div class="folder-controls">
+                ${connBadge(p)}
+                <button onclick="createOneOnOneFolder(${idx})">🤝 1-az-1 csere mappa</button>
+              </div>
             </div>
           `).join('');
         }

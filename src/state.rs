@@ -10,8 +10,10 @@ use sha2::{Digest, Sha256};
 use walkdir::WalkDir;
 
 pub const TRASH_DIR_NAME: &str = ".filepass-trash";
+pub const PARTIAL_DIR_NAME: &str = ".filepass-partial";
 pub const IGNORE_FILE_NAME: &str = ".filepassignore";
 const TOMBSTONE_RETENTION_MS: u64 = 30 * 24 * 60 * 60 * 1000;
+const PARTIAL_RETENTION_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -27,9 +29,18 @@ pub enum EntryState {
     },
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DirState {
+    Present { updated_at_ms: u64 },
+    Deleted { deleted_at_ms: u64 },
+}
+
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct SyncState {
     pub entries: BTreeMap<String, EntryState>,
+    #[serde(default)]
+    pub dirs: BTreeMap<String, DirState>,
     #[serde(default)]
     pub last_synced_hashes: BTreeMap<String, String>,
 }
@@ -118,7 +129,7 @@ pub fn should_ignore(rel_path: &str) -> bool {
         return true;
     }
     let first = rel_path.split('/').next().unwrap_or("");
-    if first == TRASH_DIR_NAME || first == ".git" {
+    if first == TRASH_DIR_NAME || first == PARTIAL_DIR_NAME || first == ".git" {
         return true;
     }
     let name = rel_path.rsplit('/').next().unwrap_or(rel_path);
@@ -168,29 +179,74 @@ pub fn hash_file(path: &Path) -> Result<String> {
     Ok(hex::encode(hasher.finalize()))
 }
 
+/// Deletes abandoned `.part` files older than `max_age_ms` in `.filepass-partial/`.
+pub fn cleanup_stale_partials(sync_dir: &Path, max_age_ms: u64) {
+    let partial_root = sync_dir.join(PARTIAL_DIR_NAME);
+    if !partial_root.exists() {
+        return;
+    }
+    let now = now_unix_ms();
+    let Ok(rd) = fs::read_dir(&partial_root) else {
+        return;
+    };
+    for entry in rd.filter_map(Result::ok) {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let modified_ms = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(now);
+        if now.saturating_sub(modified_ms) >= max_age_ms {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
 /// Reconciles `sync_dir` on disk into `state`, re-hashing only when size or mtime changed.
 pub fn reconcile_local_dir(sync_dir: &Path, state: &mut SyncState) -> Result<bool> {
     fs::create_dir_all(sync_dir)?;
+    cleanup_stale_partials(sync_dir, PARTIAL_RETENTION_MS);
+
     let ignore = IgnoreRules::load(sync_dir);
     let now = now_unix_ms();
     let mut seen = BTreeSet::new();
+    let mut seen_dirs = BTreeSet::new();
     let mut changed = false;
 
     for entry in WalkDir::new(sync_dir)
         .into_iter()
         .filter_entry(|e| {
             let name = e.file_name().to_string_lossy();
-            name != TRASH_DIR_NAME && name != ".git"
+            name != TRASH_DIR_NAME && name != PARTIAL_DIR_NAME && name != ".git"
         })
         .filter_map(Result::ok)
     {
-        if !entry.file_type().is_file() {
-            continue;
-        }
         let rel = match entry.path().strip_prefix(sync_dir) {
             Ok(p) => p.to_string_lossy().replace('\\', "/"),
             Err(_) => continue,
         };
+        if entry.file_type().is_dir() {
+            if !rel.is_empty() && !ignore.matches(&rel) {
+                seen_dirs.insert(rel.clone());
+                if !matches!(state.dirs.get(&rel), Some(DirState::Present { .. })) {
+                    state
+                        .dirs
+                        .insert(rel, DirState::Present { updated_at_ms: now });
+                    changed = true;
+                }
+            }
+            continue;
+        }
+        if !entry.file_type().is_file() {
+            continue;
+        }
         if ignore.matches(&rel) {
             continue;
         }
@@ -252,10 +308,25 @@ pub fn reconcile_local_dir(sync_dir: &Path, state: &mut SyncState) -> Result<boo
         }
     }
 
+    // Mark previously Present dirs missing from disk as Deleted.
+    let existing_dir_keys: Vec<String> = state.dirs.keys().cloned().collect();
+    for key in existing_dir_keys {
+        if !seen_dirs.contains(&key)
+            && matches!(state.dirs.get(&key), Some(DirState::Present { .. }))
+        {
+            state.dirs.insert(key, DirState::Deleted { deleted_at_ms: now });
+            changed = true;
+        }
+    }
+
     // Prune very old tombstones to keep state compact.
     state.entries.retain(|_, v| match v {
         EntryState::Deleted { deleted_at_ms } => now.saturating_sub(*deleted_at_ms) < TOMBSTONE_RETENTION_MS,
         EntryState::Present { .. } => true,
+    });
+    state.dirs.retain(|_, v| match v {
+        DirState::Deleted { deleted_at_ms } => now.saturating_sub(*deleted_at_ms) < TOMBSTONE_RETENTION_MS,
+        DirState::Present { .. } => true,
     });
     state
         .last_synced_hashes
@@ -377,15 +448,73 @@ pub fn restore_from_trash(sync_dir: &Path, stamp: &str, rel_path: &str) -> Resul
     Ok(())
 }
 
+/// Safely removes a directory only if it contains no non-ignored files or subdirectories.
+pub fn remove_empty_dir_safely(sync_dir: &Path, rel_dir: &str) -> Result<bool> {
+    let dir_path = safe_join(sync_dir, rel_dir)?;
+    if !dir_path.exists() {
+        return Ok(true);
+    }
+    if !dir_path.is_dir() {
+        return Ok(false);
+    }
+    let mut ignorable_files = Vec::new();
+    for entry in fs::read_dir(&dir_path)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let file_type = entry.file_type()?;
+        if file_type.is_dir() || !file_type.is_file() || !should_ignore(&name) {
+            return Ok(false);
+        }
+        ignorable_files.push(entry.path());
+    }
+    for f in ignorable_files {
+        let _ = fs::remove_file(f);
+    }
+    fs::remove_dir(&dir_path)?;
+    Ok(true)
+}
+
+/// Searches `.filepass-trash/` for a file matching both `expected_size` and `expected_sha256`.
+pub fn find_trashed_file_by_hash(
+    sync_dir: &Path,
+    expected_size: u64,
+    expected_sha256: &str,
+) -> Option<PathBuf> {
+    let trash_root = sync_dir.join(TRASH_DIR_NAME);
+    if !trash_root.exists() {
+        return None;
+    }
+    for entry in WalkDir::new(&trash_root).into_iter().filter_map(Result::ok) {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if meta.len() != expected_size {
+            continue;
+        }
+        if let Ok(hash) = hash_file(entry.path())
+            && hash == expected_sha256
+        {
+            return Some(entry.path().to_path_buf());
+        }
+    }
+    None
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct SyncPlan {
     pub pull_files: Vec<String>,
     pub conflict_files: Vec<String>,
     pub trash_files: Vec<(String, u64)>,
     pub adopt_tombstones: Vec<(String, u64)>,
+    pub create_dirs: Vec<String>,
+    pub remove_dirs: Vec<(String, u64)>,
+    pub adopt_dir_tombstones: Vec<(String, u64)>,
 }
 
-/// Computes which files we need to pull, copy as conflict, or move to trash given a peer's manifest.
+/// Computes which files and directories to pull, create, conflict-copy, or trash given a peer's manifest.
 pub fn compute_sync_plan(local: &SyncState, remote: &SyncState) -> SyncPlan {
     let mut plan = SyncPlan::default();
 
@@ -444,6 +573,45 @@ pub fn compute_sync_plan(local: &SyncState, remote: &SyncState) -> SyncPlan {
             ) => {
                 if r_del > l_del {
                     plan.adopt_tombstones.push((path.clone(), *r_del));
+                }
+            }
+        }
+    }
+
+    for (dir, remote_dir) in &remote.dirs {
+        if should_ignore(dir) {
+            continue;
+        }
+        match (local.dirs.get(dir), remote_dir) {
+            (None, DirState::Present { .. }) => {
+                plan.create_dirs.push(dir.clone());
+            }
+            (None, DirState::Deleted { deleted_at_ms }) => {
+                plan.adopt_dir_tombstones.push((dir.clone(), *deleted_at_ms));
+            }
+            (Some(DirState::Present { .. }), DirState::Present { .. }) => {}
+            (
+                Some(DirState::Deleted { deleted_at_ms }),
+                DirState::Present { updated_at_ms },
+            ) => {
+                if updated_at_ms > deleted_at_ms {
+                    plan.create_dirs.push(dir.clone());
+                }
+            }
+            (
+                Some(DirState::Present { updated_at_ms }),
+                DirState::Deleted { deleted_at_ms },
+            ) => {
+                if deleted_at_ms > updated_at_ms {
+                    plan.remove_dirs.push((dir.clone(), *deleted_at_ms));
+                }
+            }
+            (
+                Some(DirState::Deleted { deleted_at_ms: l_del }),
+                DirState::Deleted { deleted_at_ms: r_del },
+            ) => {
+                if r_del > l_del {
+                    plan.adopt_dir_tombstones.push((dir.clone(), *r_del));
                 }
             }
         }
@@ -606,5 +774,45 @@ mod tests {
         let plan = compute_sync_plan(&local, &remote);
         assert_eq!(plan.pull_files, vec!["keep.txt", "new.txt"]);
         assert_eq!(plan.trash_files, vec![("remove.txt".into(), 250)]);
+    }
+
+    #[test]
+    fn should_ignore_blocks_partial_dir() {
+        assert!(should_ignore(".filepass-partial/abc123.part"));
+        assert!(safe_join(Path::new("/tmp/filepass"), ".filepass-partial/abc.part").is_err());
+    }
+
+    #[test]
+    fn reconcile_tracks_directories_and_renames() {
+        let dir = temp_dir("reconcile_dirs");
+        let old_dir = dir.join("old_name");
+        fs::create_dir_all(&old_dir).unwrap();
+        fs::write(old_dir.join("data.bin"), b"payload").unwrap();
+
+        let mut state = SyncState::default();
+        assert!(reconcile_local_dir(&dir, &mut state).unwrap());
+        assert!(matches!(state.dirs.get("old_name"), Some(DirState::Present { .. })));
+
+        let new_dir = dir.join("new_name");
+        fs::rename(&old_dir, &new_dir).unwrap();
+        assert!(reconcile_local_dir(&dir, &mut state).unwrap());
+        assert!(matches!(state.dirs.get("old_name"), Some(DirState::Deleted { .. })));
+        assert!(matches!(state.dirs.get("new_name"), Some(DirState::Present { .. })));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sync_plan_handles_dirs_create_and_remove() {
+        let mut local = SyncState::default();
+        local.dirs.insert("old_dir".into(), DirState::Present { updated_at_ms: 100 });
+
+        let mut remote = SyncState::default();
+        remote.dirs.insert("old_dir".into(), DirState::Deleted { deleted_at_ms: 200 });
+        remote.dirs.insert("new_dir".into(), DirState::Present { updated_at_ms: 200 });
+
+        let plan = compute_sync_plan(&local, &remote);
+        assert_eq!(plan.create_dirs, vec!["new_dir"]);
+        assert_eq!(plan.remove_dirs, vec![("old_dir".into(), 200)]);
     }
 }

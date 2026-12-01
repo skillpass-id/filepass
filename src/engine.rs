@@ -19,14 +19,15 @@ use crate::config::{
     Config, PeerStore, peer_snapshots_file_path, peers_file_path, permissions_file_path,
     state_file_path,
 };
-use crate::permissions::FolderPermissions;
+use crate::permissions::{FolderPermissions, FolderVisibility, normalize_folder_key};
 use crate::protocol::{
-    ALPN, ControlMsg, TransferProgress, recv_control, recv_file_stream, send_control,
-    send_file_stream,
+    ALPN, ControlMsg, LOCAL_CAPABILITIES, TransferProgress, existing_partial_offset,
+    partial_file_path, recv_control, recv_file_stream, send_control, send_file_stream,
 };
 use crate::state::{
-    EntryState, IgnoreRules, SyncState, compute_sync_plan, move_to_trash, now_unix_ms,
-    reconcile_local_dir, save_conflict_copy, should_ignore,
+    DirState, EntryState, IgnoreRules, SyncState, compute_sync_plan, find_trashed_file_by_hash,
+    hash_file, move_to_trash, now_unix_ms, reconcile_local_dir, remove_empty_dir_safely, safe_join,
+    save_conflict_copy, should_ignore,
 };
 use crate::updater::{UpdateStatus, check_updates_status};
 
@@ -221,6 +222,54 @@ impl NodeCtx {
             return dash.permissions.read().await.clone();
         }
         FolderPermissions::load(&self.permissions_path).unwrap_or_default()
+    }
+
+    async fn adopt_folder_scopes(&self, scopes: &BTreeMap<String, Vec<String>>) {
+        if scopes.is_empty() {
+            return;
+        }
+        let apply = |perms: &mut FolderPermissions| -> bool {
+            let mut updated = false;
+            for (folder, allowed_peers) in scopes {
+                let key = normalize_folder_key(folder);
+                if key.is_empty() || should_ignore(&key) || perms.rules.contains_key(&key) {
+                    continue;
+                }
+                let clean_allowed: Vec<String> = allowed_peers
+                    .iter()
+                    .filter(|p| !p.is_empty() && p.as_str() != self.self_id)
+                    .cloned()
+                    .collect();
+                if clean_allowed.is_empty() {
+                    continue;
+                }
+                perms.set_rule(
+                    &key,
+                    FolderVisibility::SelectedPeers {
+                        allowed_peers: clean_allowed,
+                        read_only_peers: Vec::new(),
+                    },
+                );
+                updated = true;
+            }
+            updated
+        };
+
+        if let Some(dash) = &self.dashboard {
+            let mut perms = dash.permissions.write().await;
+            if apply(&mut perms)
+                && let Err(e) = perms.save(&self.permissions_path)
+            {
+                eprintln!("[permissions] Failed to save adopted scopes: {e:#}");
+            }
+        } else {
+            let mut perms = FolderPermissions::load(&self.permissions_path).unwrap_or_default();
+            if apply(&mut perms)
+                && let Err(e) = perms.save(&self.permissions_path)
+            {
+                eprintln!("[permissions] Failed to save adopted scopes: {e:#}");
+            }
+        }
     }
 
     async fn known_peers_vec(&self) -> Vec<String> {
@@ -637,25 +686,23 @@ async fn run_sync_round(
     });
 }
 
-fn filter_manifest_for_peer(
-    entries: &BTreeMap<String, EntryState>,
+fn filter_for_peer<V: Clone>(
+    map: &BTreeMap<String, V>,
     perms: &FolderPermissions,
     peer_id: &str,
-) -> BTreeMap<String, EntryState> {
-    entries
-        .iter()
+) -> BTreeMap<String, V> {
+    map.iter()
         .filter(|(path, _)| !should_ignore(path) && perms.can_peer_read(path, peer_id))
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect()
 }
 
-fn filter_remote_manifest_for_pull(
-    entries: &BTreeMap<String, EntryState>,
+fn filter_remote_for_pull<V: Clone>(
+    map: &BTreeMap<String, V>,
     perms: &FolderPermissions,
     peer_id: &str,
-) -> BTreeMap<String, EntryState> {
-    entries
-        .iter()
+) -> BTreeMap<String, V> {
+    map.iter()
         .filter(|(path, _)| {
             !should_ignore(path)
                 && !perms.is_local_only(path)
@@ -665,10 +712,199 @@ fn filter_remote_manifest_for_pull(
         .collect()
 }
 
+fn disk_modified_ms(path: &Path, fallback: u64) -> u64 {
+    std::fs::metadata(path)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(fallback)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn try_instant_local_sync(
+    ctx: &NodeCtx,
+    target_path: &str,
+    expected_size: u64,
+    expected_sha256: &str,
+    remote_modified_ms: u64,
+    remote_updated_at_ms: u64,
+    local_state: &mut SyncState,
+    trash_map: &BTreeMap<String, u64>,
+    moved_from_trash: &mut HashSet<String>,
+    hash_demand_count: usize,
+) -> Result<Option<EntryState>> {
+    let target_disk = safe_join(&ctx.cfg.sync_dir, target_path)?;
+
+    // 1. Move or copy directly from a pending trash source (zero-byte folder/file rename).
+    let trash_candidate: Option<(String, u64, PathBuf)> = trash_map.iter().find_map(|(old_p, del_ts)| {
+        if moved_from_trash.contains(old_p) {
+            return None;
+        }
+        match local_state.entries.get(old_p) {
+            Some(EntryState::Present { size, sha256, .. })
+                if *size == expected_size && sha256 == expected_sha256 =>
+            {
+                let old_disk = safe_join(&ctx.cfg.sync_dir, old_p).ok()?;
+                let len = std::fs::metadata(&old_disk).ok()?.len();
+                if len == expected_size {
+                    Some((old_p.clone(), *del_ts, old_disk))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    });
+
+    if let Some((old_path, del_ts, old_disk)) = trash_candidate {
+        let tgt = target_disk.clone();
+        let src = old_disk.clone();
+        let exp_hash = expected_sha256.to_string();
+        let do_rename = hash_demand_count <= 1;
+        let ok = tokio::task::spawn_blocking(move || -> Result<bool> {
+            if hash_file(&src)? != exp_hash {
+                return Ok(false);
+            }
+            if let Some(parent) = tgt.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            if do_rename {
+                std::fs::rename(&src, &tgt)?;
+            } else {
+                std::fs::copy(&src, &tgt)?;
+            }
+            Ok(true)
+        })
+        .await??;
+        if ok {
+            if do_rename {
+                moved_from_trash.insert(old_path.clone());
+                local_state
+                    .entries
+                    .insert(old_path.clone(), EntryState::Deleted { deleted_at_ms: del_ts });
+                local_state.last_synced_hashes.remove(&old_path);
+            }
+            println!("[sync] Instant local move (0 B network): {old_path} -> {target_path}");
+            return Ok(Some(EntryState::Present {
+                size: expected_size,
+                modified_ms: disk_modified_ms(&target_disk, remote_modified_ms),
+                sha256: expected_sha256.to_string(),
+                updated_at_ms: remote_updated_at_ms,
+            }));
+        }
+    }
+
+    // 2. Finalize an already-complete `.part` file from `.filepass-partial/`.
+    let part_path = partial_file_path(&ctx.cfg.sync_dir, expected_sha256);
+    if let Ok(meta) = std::fs::metadata(&part_path)
+        && meta.len() == expected_size
+    {
+        let p_src = part_path.clone();
+        let tgt = target_disk.clone();
+        let exp_hash = expected_sha256.to_string();
+        let ok = tokio::task::spawn_blocking(move || -> Result<bool> {
+            if hash_file(&p_src)? != exp_hash {
+                return Ok(false);
+            }
+            if let Some(parent) = tgt.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::rename(&p_src, &tgt)?;
+            Ok(true)
+        })
+        .await??;
+        if ok {
+            println!("[sync] Finalized complete partial download: {target_path}");
+            return Ok(Some(EntryState::Present {
+                size: expected_size,
+                modified_ms: disk_modified_ms(&target_disk, remote_modified_ms),
+                sha256: expected_sha256.to_string(),
+                updated_at_ms: remote_updated_at_ms,
+            }));
+        }
+    }
+
+    // 3. Copy locally from another identical Present file.
+    let present_candidate: Option<PathBuf> = local_state.entries.iter().find_map(|(other_p, st)| {
+        if other_p == target_path {
+            return None;
+        }
+        match st {
+            EntryState::Present { size, sha256, .. }
+                if *size == expected_size && sha256 == expected_sha256 =>
+            {
+                let other_disk = safe_join(&ctx.cfg.sync_dir, other_p).ok()?;
+                let len = std::fs::metadata(&other_disk).ok()?.len();
+                if len == expected_size {
+                    Some(other_disk)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    });
+
+    if let Some(src_disk) = present_candidate {
+        let tgt = target_disk.clone();
+        let exp_hash = expected_sha256.to_string();
+        let ok = tokio::task::spawn_blocking(move || -> Result<bool> {
+            if hash_file(&src_disk)? != exp_hash {
+                return Ok(false);
+            }
+            if let Some(parent) = tgt.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::copy(&src_disk, &tgt)?;
+            Ok(true)
+        })
+        .await??;
+        if ok {
+            println!("[sync] Local deduplicated copy (0 B network): {target_path}");
+            return Ok(Some(EntryState::Present {
+                size: expected_size,
+                modified_ms: disk_modified_ms(&target_disk, remote_modified_ms),
+                sha256: expected_sha256.to_string(),
+                updated_at_ms: remote_updated_at_ms,
+            }));
+        }
+    }
+
+    // 4. Recover from `.filepass-trash/` by content hash.
+    let sync_dir = ctx.cfg.sync_dir.clone();
+    let exp_hash = expected_sha256.to_string();
+    let tgt = target_disk.clone();
+    let ok = tokio::task::spawn_blocking(move || -> Result<bool> {
+        let Some(trash_src) = find_trashed_file_by_hash(&sync_dir, expected_size, &exp_hash) else {
+            return Ok(false);
+        };
+        if let Some(parent) = tgt.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::copy(&trash_src, &tgt)?;
+        Ok(true)
+    })
+    .await??;
+    if ok {
+        println!("[sync] Local recovery from trash cache (0 B network): {target_path}");
+        return Ok(Some(EntryState::Present {
+            size: expected_size,
+            modified_ms: disk_modified_ms(&target_disk, remote_modified_ms),
+            sha256: expected_sha256.to_string(),
+            updated_at_ms: remote_updated_at_ms,
+        }));
+    }
+
+    Ok(None)
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn apply_pull_phase(
     ctx: &NodeCtx,
     remote_id: &str,
     peer_name: &str,
+    peer_supports_resume: bool,
     perms: &FolderPermissions,
     send: &mut iroh::endpoint::SendStream,
     recv: &mut iroh::endpoint::RecvStream,
@@ -676,10 +912,11 @@ async fn apply_pull_phase(
     remote_state: &SyncState,
 ) -> Result<bool> {
     let filtered_remote = SyncState {
-        entries: filter_remote_manifest_for_pull(&remote_state.entries, perms, remote_id),
+        entries: filter_remote_for_pull(&remote_state.entries, perms, remote_id),
+        dirs: filter_remote_for_pull(&remote_state.dirs, perms, remote_id),
         last_synced_hashes: BTreeMap::new(),
     };
-    let plan = compute_sync_plan(local_state, &filtered_remote);
+    let mut plan = compute_sync_plan(local_state, &filtered_remote);
     let conflict_set: BTreeSet<String> = plan.conflict_files.iter().cloned().collect();
     let mut changed = false;
 
@@ -691,18 +928,41 @@ async fn apply_pull_phase(
         changed = true;
     }
 
-    for (path, deleted_at_ms) in plan.trash_files {
-        ctx.mark_internal_write();
-        if let Err(e) = move_to_trash(&ctx.cfg.sync_dir, &path) {
-            eprintln!("[trash] Could not move {path} to trash: {e:#}");
-            continue;
-        }
+    for (dir, deleted_at_ms) in plan.adopt_dir_tombstones {
         local_state
-            .entries
-            .insert(path.clone(), EntryState::Deleted { deleted_at_ms });
-        local_state.last_synced_hashes.remove(&path);
-        println!("[sync] Moved deleted file to trash: {path}");
+            .dirs
+            .insert(dir, DirState::Deleted { deleted_at_ms });
         changed = true;
+    }
+
+    plan.create_dirs.sort_by(|a, b| {
+        a.matches('/')
+            .count()
+            .cmp(&b.matches('/').count())
+            .then_with(|| a.cmp(b))
+    });
+    for dir in plan.create_dirs {
+        let disk_dir = safe_join(&ctx.cfg.sync_dir, &dir)?;
+        ctx.mark_internal_write();
+        std::fs::create_dir_all(&disk_dir)?;
+        let updated_at_ms = match filtered_remote.dirs.get(&dir) {
+            Some(DirState::Present { updated_at_ms }) => *updated_at_ms,
+            _ => now_unix_ms(),
+        };
+        local_state
+            .dirs
+            .insert(dir, DirState::Present { updated_at_ms });
+        changed = true;
+    }
+
+    let trash_map: BTreeMap<String, u64> = plan.trash_files.iter().cloned().collect();
+    let mut moved_from_trash: HashSet<String> = HashSet::new();
+
+    let mut pull_hash_counts: BTreeMap<String, usize> = BTreeMap::new();
+    for path in &plan.pull_files {
+        if let Some(EntryState::Present { sha256, .. }) = filtered_remote.entries.get(path) {
+            *pull_hash_counts.entry(sha256.clone()).or_insert(0) += 1;
+        }
     }
 
     for path in plan.pull_files {
@@ -718,7 +978,54 @@ async fn apply_pull_phase(
             }
         }
 
-        send_control(send, &ControlMsg::RequestFile { path: path.clone() }).await?;
+        let remote_meta = match filtered_remote.entries.get(&path) {
+            Some(EntryState::Present {
+                size,
+                modified_ms,
+                sha256,
+                updated_at_ms,
+            }) => Some((*size, *modified_ms, sha256.clone(), *updated_at_ms)),
+            _ => None,
+        };
+
+        if let Some((r_size, r_mod, ref r_hash, r_upd)) = remote_meta {
+            ctx.mark_internal_write();
+            let demand = pull_hash_counts.get(r_hash).copied().unwrap_or(1);
+            if let Some(new_entry) = try_instant_local_sync(
+                ctx,
+                &path,
+                r_size,
+                r_hash,
+                r_mod,
+                r_upd,
+                local_state,
+                &trash_map,
+                &mut moved_from_trash,
+                demand,
+            )
+            .await?
+            {
+                local_state
+                    .last_synced_hashes
+                    .insert(path.clone(), r_hash.clone());
+                local_state.entries.insert(path.clone(), new_entry);
+                changed = true;
+                continue;
+            }
+        }
+
+        let req_msg = match (peer_supports_resume, &remote_meta) {
+            (true, Some((r_size, _, r_hash, _))) => {
+                let offset = existing_partial_offset(&ctx.cfg.sync_dir, r_hash, *r_size).unwrap_or(0);
+                ControlMsg::RequestFileFrom {
+                    path: path.clone(),
+                    offset,
+                    expected_sha256: r_hash.clone(),
+                }
+            }
+            _ => ControlMsg::RequestFile { path: path.clone() },
+        };
+        send_control(send, &req_msg).await?;
         ctx.mark_internal_write();
         if let Some(new_entry) = recv_file_stream(
             recv,
@@ -729,6 +1036,7 @@ async fn apply_pull_phase(
         )
         .await?
         {
+            ctx.mark_internal_write();
             if let EntryState::Present { ref sha256, .. } = new_entry {
                 local_state
                     .last_synced_hashes
@@ -737,6 +1045,45 @@ async fn apply_pull_phase(
             local_state.entries.insert(path.clone(), new_entry);
             println!("[sync] Synced file from peer: {path}");
             changed = true;
+        }
+    }
+
+    for (path, deleted_at_ms) in plan.trash_files {
+        if moved_from_trash.contains(&path) {
+            continue;
+        }
+        ctx.mark_internal_write();
+        if let Err(e) = move_to_trash(&ctx.cfg.sync_dir, &path) {
+            eprintln!("[trash] Could not move {path} to trash: {e:#}");
+            continue;
+        }
+        local_state
+            .entries
+            .insert(path.clone(), EntryState::Deleted { deleted_at_ms });
+        local_state.last_synced_hashes.remove(&path);
+        println!("[sync] Moved deleted file to trash: {path}");
+        changed = true;
+    }
+
+    plan.remove_dirs.sort_by(|a, b| {
+        b.0.matches('/')
+            .count()
+            .cmp(&a.0.matches('/').count())
+            .then_with(|| b.0.len().cmp(&a.0.len()))
+    });
+    for (dir, deleted_at_ms) in plan.remove_dirs {
+        ctx.mark_internal_write();
+        match remove_empty_dir_safely(&ctx.cfg.sync_dir, &dir) {
+            Ok(true) => {
+                local_state
+                    .dirs
+                    .insert(dir, DirState::Deleted { deleted_at_ms });
+                changed = true;
+            }
+            Ok(false) => {}
+            Err(e) => {
+                eprintln!("[sync] Could not remove empty folder {dir}: {e:#}");
+            }
         }
     }
 
@@ -788,6 +1135,37 @@ async fn serve_pull_phase(
                             &ctx.cfg.sync_dir,
                             &path,
                             entry,
+                            0,
+                            None,
+                            peer_name,
+                            ctx.progress_slot(),
+                        )
+                        .await?;
+                        remote_manifest.insert(path, entry.clone());
+                    }
+                    None => {
+                        send_control(send, &ControlMsg::FileNotFound { path }).await?;
+                    }
+                }
+            }
+            ControlMsg::RequestFileFrom {
+                path,
+                offset,
+                expected_sha256,
+            } => {
+                if !perms.can_peer_read(&path, remote_id) || should_ignore(&path) {
+                    send_control(send, &ControlMsg::FileNotFound { path }).await?;
+                    continue;
+                }
+                match local_state.entries.get(&path) {
+                    Some(entry) => {
+                        send_file_stream(
+                            send,
+                            &ctx.cfg.sync_dir,
+                            &path,
+                            entry,
+                            offset,
+                            Some(&expected_sha256),
                             peer_name,
                             ctx.progress_slot(),
                         )
@@ -840,20 +1218,23 @@ async fn run_outgoing_session<A: Into<iroh::EndpointAddr>>(
             nonce: nonce_c,
             auth_mac,
             known_peers,
+            capabilities: LOCAL_CAPABILITIES.iter().map(|s| (*s).to_string()).collect(),
         },
     )
     .await?;
 
-    let (peer_device_name, nonce_s, peer_mac, remote_peers) = match recv_control(&mut recv).await? {
+    let (peer_device_name, nonce_s, peer_mac, remote_peers, peer_caps) = match recv_control(&mut recv).await? {
         ControlMsg::HelloAck {
             device_name,
             nonce,
             auth_mac,
             known_peers,
-        } => (device_name, nonce, auth_mac, known_peers),
+            capabilities,
+        } => (device_name, nonce, auth_mac, known_peers, capabilities),
         ControlMsg::Error { message } => bail!("Peer rejected connection: {message}"),
         other => bail!("Expected HelloAck, got {other:?}"),
     };
+    let peer_supports_resume = peer_caps.iter().any(|c| c == "resume-v1");
 
     let mut combined_nonces = [0u8; 32];
     combined_nonces[..16].copy_from_slice(&nonce_c);
@@ -884,22 +1265,33 @@ async fn run_outgoing_session<A: Into<iroh::EndpointAddr>>(
     let _lock = ctx.sync_lock.lock().await;
     let mut local_state = ctx.reconcile_and_load_state().await?;
     let perms = ctx.current_permissions().await;
-    let outgoing_entries = filter_manifest_for_peer(&local_state.entries, &perms, &remote_id_str);
+    let outgoing_entries = filter_for_peer(&local_state.entries, &perms, &remote_id_str);
+    let outgoing_dirs = filter_for_peer(&local_state.dirs, &perms, &remote_id_str);
+    let outgoing_scopes = perms.scopes_for_peer(&ctx.self_id, &remote_id_str);
 
     send_control(
         &mut send,
         &ControlMsg::Manifest {
             entries: outgoing_entries,
+            dirs: outgoing_dirs,
+            folder_scopes: outgoing_scopes,
         },
     )
     .await?;
 
-    let mut remote_entries = match recv_control(&mut recv).await? {
-        ControlMsg::Manifest { entries } => entries,
+    let (mut remote_entries, remote_dirs, remote_scopes) = match recv_control(&mut recv).await? {
+        ControlMsg::Manifest {
+            entries,
+            dirs,
+            folder_scopes,
+        } => (entries, dirs, folder_scopes),
         other => bail!("Expected Manifest, got {other:?}"),
     };
+    ctx.adopt_folder_scopes(&remote_scopes).await;
+    let perms = ctx.current_permissions().await;
     let remote_state = SyncState {
         entries: remote_entries.clone(),
+        dirs: remote_dirs,
         last_synced_hashes: BTreeMap::new(),
     };
 
@@ -907,6 +1299,7 @@ async fn run_outgoing_session<A: Into<iroh::EndpointAddr>>(
         ctx,
         &remote_id_str,
         &peer_device_name,
+        peer_supports_resume,
         &perms,
         &mut send,
         &mut recv,
@@ -944,7 +1337,7 @@ async fn handle_incoming_connection(
     let remote_id_str = conn.remote_id().to_string();
     let (mut send, mut recv) = conn.accept_bi().await?;
 
-    let (protocol_version, peer_device_name, nonce_c, peer_mac, remote_peers) =
+    let (protocol_version, peer_device_name, nonce_c, peer_mac, remote_peers, peer_caps) =
         match recv_control(&mut recv).await? {
             ControlMsg::Hello {
                 protocol_version,
@@ -952,9 +1345,18 @@ async fn handle_incoming_connection(
                 nonce,
                 auth_mac,
                 known_peers,
-            } => (protocol_version, device_name, nonce, auth_mac, known_peers),
+                capabilities,
+            } => (
+                protocol_version,
+                device_name,
+                nonce,
+                auth_mac,
+                known_peers,
+                capabilities,
+            ),
             other => bail!("Expected Hello, got {other:?}"),
         };
+    let peer_supports_resume = peer_caps.iter().any(|c| c == "resume-v1");
 
     if protocol_version != 1 {
         let _ = send_control(
@@ -1019,6 +1421,7 @@ async fn handle_incoming_connection(
             nonce: nonce_s,
             auth_mac: ack_mac,
             known_peers: known_peers.into_iter().collect(),
+            capabilities: LOCAL_CAPABILITIES.iter().map(|s| (*s).to_string()).collect(),
         },
     )
     .await?;
@@ -1035,22 +1438,32 @@ async fn handle_incoming_connection(
 
     let _lock = ctx.sync_lock.lock().await;
     let mut local_state = ctx.reconcile_and_load_state().await?;
-    let perms = ctx.current_permissions().await;
 
-    let mut remote_entries = match recv_control(&mut recv).await? {
-        ControlMsg::Manifest { entries } => entries,
+    let (mut remote_entries, remote_dirs, remote_scopes) = match recv_control(&mut recv).await? {
+        ControlMsg::Manifest {
+            entries,
+            dirs,
+            folder_scopes,
+        } => (entries, dirs, folder_scopes),
         other => bail!("Expected Manifest, got {other:?}"),
     };
+    ctx.adopt_folder_scopes(&remote_scopes).await;
+    let perms = ctx.current_permissions().await;
     let remote_state = SyncState {
         entries: remote_entries.clone(),
+        dirs: remote_dirs,
         last_synced_hashes: BTreeMap::new(),
     };
 
-    let outgoing_entries = filter_manifest_for_peer(&local_state.entries, &perms, &remote_id_str);
+    let outgoing_entries = filter_for_peer(&local_state.entries, &perms, &remote_id_str);
+    let outgoing_dirs = filter_for_peer(&local_state.dirs, &perms, &remote_id_str);
+    let outgoing_scopes = perms.scopes_for_peer(&ctx.self_id, &remote_id_str);
     send_control(
         &mut send,
         &ControlMsg::Manifest {
             entries: outgoing_entries,
+            dirs: outgoing_dirs,
+            folder_scopes: outgoing_scopes,
         },
     )
     .await?;
@@ -1070,6 +1483,7 @@ async fn handle_incoming_connection(
         ctx,
         &remote_id_str,
         &peer_device_name,
+        peer_supports_resume,
         &perms,
         &mut send,
         &mut recv,
@@ -1092,8 +1506,7 @@ mod tests {
     use super::*;
     use crate::auth::{AuthMode, derive_host_secret_key, generate_sync_key, normalize_key};
     use crate::config::Role;
-    use crate::permissions::FolderVisibility;
-    use crate::state::TRASH_DIR_NAME;
+    use crate::state::{TRASH_DIR_NAME, list_trash_items};
 
     fn test_ctx(dir: PathBuf, key: &str, role: Role, self_id: String) -> Arc<NodeCtx> {
         let norm = normalize_key(key).unwrap();
@@ -1290,6 +1703,264 @@ mod tests {
         server.abort();
         ep_a.close().await;
         ep_b.close().await;
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn e2e_resumable_large_file_transfer() {
+        let base = std::env::temp_dir().join(format!("filepass_resume_{}", now_unix_ms()));
+        let dir_a = base.join("node_a");
+        let dir_b = base.join("node_b");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+
+        let key = generate_sync_key();
+        let norm = normalize_key(&key).unwrap();
+        let host_secret = derive_host_secret_key(&norm);
+
+        let ep_a = Endpoint::builder(presets::Minimal)
+            .secret_key(host_secret)
+            .alpns(vec![ALPN.to_vec()])
+            .bind()
+            .await
+            .unwrap();
+        let ep_b = Endpoint::builder(presets::Minimal)
+            .alpns(vec![ALPN.to_vec()])
+            .bind()
+            .await
+            .unwrap();
+
+        let ctx_a = test_ctx(dir_a, &key, Role::Host, ep_a.id().to_string());
+        let ctx_b = test_ctx(dir_b, &key, Role::Peer, ep_b.id().to_string());
+
+        // ~1.5 MiB deterministic payload so multiple 256 KiB chunks are exercised.
+        let mut payload = vec![0u8; 1_572_864];
+        for (i, b) in payload.iter_mut().enumerate() {
+            *b = ((i * 31 + 7) % 251) as u8;
+        }
+        let file_a = ctx_a.cfg.sync_dir.join("large_video.bin");
+        std::fs::write(&file_a, &payload).unwrap();
+        let expected_hash = hash_file(&file_a).unwrap();
+
+        // Pre-seed B's .filepass-partial/<sha256>.part with first ~600 KiB to simulate crash mid-stream.
+        let part_path = partial_file_path(&ctx_b.cfg.sync_dir, &expected_hash);
+        std::fs::create_dir_all(part_path.parent().unwrap()).unwrap();
+        std::fs::write(&part_path, &payload[..600_000]).unwrap();
+        assert_eq!(
+            existing_partial_offset(&ctx_b.cfg.sync_dir, &expected_hash, payload.len() as u64),
+            Some(600_000)
+        );
+
+        let st_tx = dummy_status_tx();
+        let accept_a = ep_a.clone();
+        let accept_ctx = Arc::clone(&ctx_a);
+        let accept_st = st_tx.clone();
+        let server = tokio::spawn(async move {
+            if let Some(incoming) = accept_a.accept().await {
+                let _ = handle_incoming_connection(incoming, &accept_ctx, &accept_st).await;
+            }
+        });
+
+        run_outgoing_session(&ep_b, ep_a.addr(), ep_a.id(), &ctx_b, &st_tx)
+            .await
+            .unwrap();
+
+        let file_b = ctx_b.cfg.sync_dir.join("large_video.bin");
+        assert!(file_b.exists());
+        assert_eq!(hash_file(&file_b).unwrap(), expected_hash);
+        assert!(!part_path.exists(), ".part should be renamed to target upon completion");
+
+        server.abort();
+        ep_a.close().await;
+        ep_b.close().await;
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn e2e_folder_rename_and_empty_dir_sync() {
+        let base = std::env::temp_dir().join(format!("filepass_rename_{}", now_unix_ms()));
+        let dir_a = base.join("node_a");
+        let dir_b = base.join("node_b");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+
+        let key = generate_sync_key();
+        let norm = normalize_key(&key).unwrap();
+        let host_secret = derive_host_secret_key(&norm);
+
+        let ep_a = Endpoint::builder(presets::Minimal)
+            .secret_key(host_secret)
+            .alpns(vec![ALPN.to_vec()])
+            .bind()
+            .await
+            .unwrap();
+        let ep_b = Endpoint::builder(presets::Minimal)
+            .alpns(vec![ALPN.to_vec()])
+            .bind()
+            .await
+            .unwrap();
+
+        let ctx_a = test_ctx(dir_a, &key, Role::Host, ep_a.id().to_string());
+        let ctx_b = test_ctx(dir_b, &key, Role::Peer, ep_b.id().to_string());
+
+        std::fs::create_dir_all(ctx_a.cfg.sync_dir.join("old_folder")).unwrap();
+        std::fs::write(ctx_a.cfg.sync_dir.join("old_folder/big.bin"), b"rename-me-payload").unwrap();
+        std::fs::create_dir_all(ctx_a.cfg.sync_dir.join("empty_shared")).unwrap();
+
+        let st_tx = dummy_status_tx();
+        let accept_a = ep_a.clone();
+        let accept_ctx = Arc::clone(&ctx_a);
+        let accept_st = st_tx.clone();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                if let Some(incoming) = accept_a.accept().await {
+                    let c = Arc::clone(&accept_ctx);
+                    let st = accept_st.clone();
+                    tokio::spawn(async move {
+                        let _ = handle_incoming_connection(incoming, &c, &st).await;
+                    });
+                }
+            }
+        });
+
+        run_outgoing_session(&ep_b, ep_a.addr(), ep_a.id(), &ctx_b, &st_tx)
+            .await
+            .unwrap();
+        assert!(ctx_b.cfg.sync_dir.join("old_folder/big.bin").exists());
+        assert!(ctx_b.cfg.sync_dir.join("empty_shared").is_dir());
+
+        // Rename folder on A and add another empty folder.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        std::fs::rename(
+            ctx_a.cfg.sync_dir.join("old_folder"),
+            ctx_a.cfg.sync_dir.join("renamed_folder"),
+        )
+        .unwrap();
+        std::fs::create_dir_all(ctx_a.cfg.sync_dir.join("another_empty")).unwrap();
+
+        run_outgoing_session(&ep_b, ep_a.addr(), ep_a.id(), &ctx_b, &st_tx)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            std::fs::read(ctx_b.cfg.sync_dir.join("renamed_folder/big.bin")).unwrap(),
+            b"rename-me-payload"
+        );
+        assert!(!ctx_b.cfg.sync_dir.join("old_folder").exists());
+        assert!(ctx_b.cfg.sync_dir.join("another_empty").is_dir());
+        assert!(
+            list_trash_items(&ctx_b.cfg.sync_dir).unwrap().is_empty(),
+            "Local move should rename big.bin in place without trashing it"
+        );
+
+        server.abort();
+        ep_a.close().await;
+        ep_b.close().await;
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn e2e_one_on_one_peer_folder_stays_private_from_third_peer() {
+        let base = std::env::temp_dir().join(format!("filepass_1on1_{}", now_unix_ms()));
+        let dir_a = base.join("node_a");
+        let dir_b = base.join("node_b");
+        let dir_c = base.join("node_c");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        std::fs::create_dir_all(&dir_c).unwrap();
+
+        let key = generate_sync_key();
+        let norm = normalize_key(&key).unwrap();
+        let host_secret = derive_host_secret_key(&norm);
+
+        let ep_a = Endpoint::builder(presets::Minimal)
+            .secret_key(host_secret)
+            .alpns(vec![ALPN.to_vec()])
+            .bind()
+            .await
+            .unwrap();
+        let ep_b = Endpoint::builder(presets::Minimal)
+            .alpns(vec![ALPN.to_vec()])
+            .bind()
+            .await
+            .unwrap();
+        let ep_c = Endpoint::builder(presets::Minimal)
+            .alpns(vec![ALPN.to_vec()])
+            .bind()
+            .await
+            .unwrap();
+
+        let ctx_a = test_ctx(dir_a, &key, Role::Host, ep_a.id().to_string());
+        let ctx_b = test_ctx(dir_b, &key, Role::Peer, ep_b.id().to_string());
+        let ctx_c = test_ctx(dir_c, &key, Role::Peer, ep_c.id().to_string());
+
+        let mut perms_a = FolderPermissions::default();
+        perms_a.set_rule(
+            "Csere - B",
+            FolderVisibility::SelectedPeers {
+                allowed_peers: vec![ep_b.id().to_string()],
+                read_only_peers: vec![],
+            },
+        );
+        perms_a.save(&ctx_a.permissions_path).unwrap();
+
+        std::fs::create_dir_all(ctx_a.cfg.sync_dir.join("Csere - B")).unwrap();
+        std::fs::write(ctx_a.cfg.sync_dir.join("Csere - B/secret.txt"), b"only-a-and-b").unwrap();
+        std::fs::write(ctx_a.cfg.sync_dir.join("public.txt"), b"for-all").unwrap();
+
+        let st_tx = dummy_status_tx();
+        let accept_a = ep_a.clone();
+        let accept_ctx_a = Arc::clone(&ctx_a);
+        let accept_st_a = st_tx.clone();
+        let server_a = tokio::spawn(async move {
+            for _ in 0..2 {
+                if let Some(incoming) = accept_a.accept().await {
+                    let c = Arc::clone(&accept_ctx_a);
+                    let st = accept_st_a.clone();
+                    tokio::spawn(async move {
+                        let _ = handle_incoming_connection(incoming, &c, &st).await;
+                    });
+                }
+            }
+        });
+
+        let accept_b = ep_b.clone();
+        let accept_ctx_b = Arc::clone(&ctx_b);
+        let accept_st_b = st_tx.clone();
+        let server_b = tokio::spawn(async move {
+            if let Some(incoming) = accept_b.accept().await {
+                let _ = handle_incoming_connection(incoming, &accept_ctx_b, &accept_st_b).await;
+            }
+        });
+
+        // A <-> B sync: B receives Csere - B and adopts the 1-on-1 scope rule locally.
+        run_outgoing_session(&ep_b, ep_a.addr(), ep_a.id(), &ctx_b, &st_tx)
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read(ctx_b.cfg.sync_dir.join("Csere - B/secret.txt")).unwrap(),
+            b"only-a-and-b"
+        );
+        let perms_b = FolderPermissions::load(&ctx_b.permissions_path).unwrap();
+        assert!(!perms_b.can_peer_read("Csere - B/secret.txt", &ep_c.id().to_string()));
+        assert!(perms_b.can_peer_read("Csere - B/secret.txt", &ep_a.id().to_string()));
+
+        // C syncs with both A and B: C receives public.txt, never Csere - B.
+        run_outgoing_session(&ep_c, ep_a.addr(), ep_a.id(), &ctx_c, &st_tx)
+            .await
+            .unwrap();
+        run_outgoing_session(&ep_c, ep_b.addr(), ep_b.id(), &ctx_c, &st_tx)
+            .await
+            .unwrap();
+
+        assert_eq!(std::fs::read(ctx_c.cfg.sync_dir.join("public.txt")).unwrap(), b"for-all");
+        assert!(!ctx_c.cfg.sync_dir.join("Csere - B").exists());
+
+        server_a.abort();
+        server_b.abort();
+        ep_a.close().await;
+        ep_b.close().await;
+        ep_c.close().await;
         let _ = std::fs::remove_dir_all(&base);
     }
 }

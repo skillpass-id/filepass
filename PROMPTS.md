@@ -36,4 +36,12 @@ Ez a fájl dokumentálja a projektet létrehozó és továbbfejlesztő kérések
 - **Diagnosztizált okok (`~/Library/Logs/filepass.log`):** A 20 másodperces teljes munkamenet-időtúllépés megszakította a 2,3 GB-os videó szinkronizálását, tévesen *Offline* státuszra állította a társgépet és 15 másodpercenként újraindította az átvitelt; emellett a macOS `Icon\r` mappa-ikon fájl is a szinkronlistába került.
 - **Javítások:** 1 MiB-os chunkok csomagközi 45s timeouttal, `spawn_blocking` hashelés, `active_peers` duplikáció-védelem, azonnali Online státusz, élő sebesség/előrehaladás csík, `src/permissions.rs` mappaszintű ACL + jogosultsági UI + leírás, `Icon\r` kizárása és `Mutatás Finderben (⌃⌘T)` gomb.
 
+## 7. Folytatható streaming, azonnali mappaátnevezés és 1-az-1 partnermappa (`v0.5.0`)
+- **Kérés:** Mappaátnevezés hibájának javítása, Dropbox-szerű nagyfájl-streamelés (2 GB+ videókhoz), valamint olyan 1-az-1 csere-mappa, amely csak két kiválasztott gép között látszik.
+- **Diagnosztizált hiba:** A `v0.4.0`-ban 1 MiB-ra növelt chunk méretet a régebbi `v0.3.0`-s kliens (`Kerek-Mac-Studio`) elutasította (`Frame length exceeds maximum 262144` → `closed by peer: 0`).
+- **Megvalósítás (`v0.5.0`):**
+  - **Visszafelé kompatibilis 256 KiB-os streamelés és bájt-offset folytatás (`.filepass-partial/`):** Megszakadt átvitel után pontosan a fogadott bájtszámtól folytatja a letöltést.
+  - **Tartalomalapú (SHA-256) helyi áthelyezés és üres mappák szinkronja (`DirState`):** Átnevezett mappáknál a nagy fájlokat hálózati forgalom nélkül helyben mozgatja át és törli a kiürült régi mappát.
+  - **1 kattintásos `🤝 1-az-1 csere mappa` + automatikus jogosultság-tükrözés (`scopes_for_peer`):** A felületen létrehozott kétfős mappa a partner gépen is zárt marad harmadik felek elől.
+
 

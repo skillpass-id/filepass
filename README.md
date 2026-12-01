@@ -2,10 +2,11 @@
 
 Titkosított, peer-to-peer fájlszinkronizáló **helyi hálózaton (LAN mDNS) és interneten keresztül**, egyetlen `.env` szinkronizációs kulccsal, Rustban írva.
 
-## Főbb jellemzők (`v0.4.0`)
+## Főbb jellemzők (`v0.5.0`)
 
-- **Nagy fájlok (2 GB+) stabil átvitele és élő sebességkijelzés:** 1 MiB-os streamelt átvitel, háttérszálas SHA-256 hashelés és valós idejű átviteli csík (`%`, MB/s).
-- **Mappaszerkezet és jogosultságok a felületen:** Minden almappánál beállítható, hogy 🌐 *Közös (minden gép)*, 🔒 *Csak ezen a gépen (Privát)* vagy 👥 *Kiválasztott gépek* lássák (akár *Csak olvasás* joggal).
+- **Dropbox-stílusú folytatható nagyfájl-átvitel (2 GB+):** Tartalom-azonosított `.filepass-partial/` részadat-kezelés (`RequestFileFrom` bájt-offsettel), 256 KiB-os streamelt QUIC blokkok és élő sebességkijelzés — megszakadás esetén onnan folytatja, ahol abbahagyta.
+- **Azonnali mappaátnevezés, SHA-256 deduplikáció és üres mappák szinkronja:** Mappa/fájl átnevezésekor a társgépek helyben, 0 bájt hálózati forgalommal nevezik át a nagy fájlokat és tisztán eltávolítják a régi üres mappákat.
+- **Mappaszerkezet, jogosultságok és 1-az-1 partnermappa:** Minden almappa beállítható 🌐 *Közös*, 🔒 *Csak ezen a gépen*, 🤝 *1-az-1 csere mappa (csak két adott gép között)* vagy 👥 *Kiválasztott gépek* módra, automatikus ACL-tükrözéssel.
 - **Automatikus frissítésfigyelő, 1 kattintásos frissítés és visszaállás (rollback):** A program automatikusan ellenőrzi a GitHub Releases kiadásokat, a menüsávban és a webes felületen is jelzi az új verziót, SHA-256 ellenőrzéssel telepít vagy áll vissza bármely korábbi verzióra (`filepass update` / `filepass versions`).
 - **Névjegy és változásnapló:** A helyi UI *Névjegy és verziókezelés* szekciójában minden kiadás változásai és fejlesztői adatai (*SuperSkiller.com ZRt. · Kerek István*) áttekinthetők.
 

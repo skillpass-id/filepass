@@ -127,6 +127,30 @@ impl FolderPermissions {
             }
         }
     }
+
+    /// Returns folder ACL scopes relevant to `peer_id` so the peer mirrors the restriction locally.
+    pub fn scopes_for_peer(&self, self_id: &str, peer_id: &str) -> BTreeMap<String, Vec<String>> {
+        let mut out = BTreeMap::new();
+        for (folder, vis) in &self.rules {
+            if let FolderVisibility::SelectedPeers { allowed_peers, .. } = vis
+                && allowed_peers.iter().any(|p| p == peer_id)
+            {
+                let mut peer_allowed = Vec::with_capacity(allowed_peers.len());
+                if !self_id.is_empty() {
+                    peer_allowed.push(self_id.to_string());
+                }
+                for p in allowed_peers {
+                    if p != peer_id && p != self_id {
+                        peer_allowed.push(p.clone());
+                    }
+                }
+                if !peer_allowed.is_empty() {
+                    out.insert(folder.clone(), peer_allowed);
+                }
+            }
+        }
+        out
+    }
 }
 
 #[cfg(test)]
@@ -166,5 +190,10 @@ mod tests {
         assert!(perms.can_peer_read("partner-only/a.txt", "peerB"));
         assert!(!perms.can_peer_write("partner-only/a.txt", "peerB"));
         assert!(!perms.can_peer_read("partner-only/a.txt", "peerC"));
+
+        let scopes_a = perms.scopes_for_peer("selfID", "peerA");
+        assert_eq!(scopes_a.get("partner-only").unwrap(), &vec!["selfID", "peerB"]);
+        assert_eq!(scopes_a.get("privat/shared-sub").unwrap(), &vec!["selfID"]);
+        assert!(perms.scopes_for_peer("selfID", "peerC").is_empty());
     }
 }

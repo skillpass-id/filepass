@@ -15,7 +15,10 @@ use crate::engine::{DashboardHandle, EngineCommand, EngineStatus};
 use crate::permissions::{FolderVisibility, normalize_folder_key};
 use crate::places::{open_in_file_manager, reveal_in_file_manager};
 use crate::protocol::TransferProgress;
-use crate::state::{EntryState, TRASH_DIR_NAME, TrashItem, list_trash_items, restore_from_trash, safe_join};
+use crate::state::{
+    EntryState, PARTIAL_DIR_NAME, TRASH_DIR_NAME, TrashItem, list_trash_items, restore_from_trash,
+    safe_join,
+};
 use crate::updater::{
     CURRENT_VERSION, InstallOutcome, UpdateStatus, check_updates_status, current_target_triple,
     install_release_tag,
@@ -224,13 +227,19 @@ async fn handle_http(
 
     let (path, query) = full_target.split_once('?').unwrap_or((full_target, ""));
 
-    // Serve favicons without requiring the auth token so browsers never log 401.
-    if method == "GET" && path == "/favicon.ico" {
-        write_resp(&mut stream, "200 OK", "image/x-icon", FAVICON_ICO).await?;
+    // Serve favicons (GET and HEAD) without requiring the auth token so browsers never log 401.
+    if (method == "GET" || method == "HEAD") && path == "/favicon.ico" {
+        let body = if method == "HEAD" { &[][..] } else { FAVICON_ICO };
+        write_resp(&mut stream, "200 OK", "image/x-icon", body).await?;
         return Ok(());
     }
-    if method == "GET" && path == "/favicon.svg" {
-        write_resp(&mut stream, "200 OK", "image/svg+xml; charset=utf-8", FAVICON_SVG.as_bytes()).await?;
+    if (method == "GET" || method == "HEAD") && path == "/favicon.svg" {
+        let body = if method == "HEAD" {
+            &[][..]
+        } else {
+            FAVICON_SVG.as_bytes()
+        };
+        write_resp(&mut stream, "200 OK", "image/svg+xml; charset=utf-8", body).await?;
         return Ok(());
     }
 
@@ -443,7 +452,7 @@ async fn build_dashboard_dto(dash: &DashboardHandle) -> DashboardDto {
             .into_iter()
             .filter_entry(|e| {
                 let name = e.file_name().to_string_lossy();
-                name != TRASH_DIR_NAME && name != ".git"
+                name != TRASH_DIR_NAME && name != PARTIAL_DIR_NAME && name != ".git"
             })
             .filter_map(Result::ok)
         {
@@ -634,6 +643,15 @@ mod tests {
         let mut out_fav = Vec::new();
         s_fav.read_to_end(&mut out_fav).await.unwrap();
         assert!(String::from_utf8_lossy(&out_fav).starts_with("HTTP/1.1 200"));
+
+        let mut s_head = TcpStream::connect(("127.0.0.1", info.port)).await.unwrap();
+        s_head
+            .write_all(b"HEAD /favicon.ico HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .await
+            .unwrap();
+        let mut out_head = Vec::new();
+        s_head.read_to_end(&mut out_head).await.unwrap();
+        assert!(String::from_utf8_lossy(&out_head).starts_with("HTTP/1.1 200"));
 
         let mut s1 = TcpStream::connect(("127.0.0.1", info.port)).await.unwrap();
         s1.write_all(b"GET /api/dashboard HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")

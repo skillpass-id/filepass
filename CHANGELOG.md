@@ -1,5 +1,11 @@
 # FilePass Változásnapló (Changelog)
 
+## v0.5.0
+- **Dropbox-stílusú folytatható streamelt nagyfájl-átvitel (2 GB+):** A megszakadt nagy fájlok részletei megmaradnak a `.filepass-partial/<sha256>.part` tárolóban, így újracsatlakozáskor pontosan onnan folytatódik a letöltés (`RequestFileFrom` + átviteli csík folytatási jelzéssel), nem nulláról.
+- **Visszafelé kompatibilis 256 KiB-os drót-blokkméret (`WIRE_CHUNK_LEN`):** Kijavítva a `v0.3.0` és `v0.4.x` közötti csomagméret-inkompatibilitás, ami nagy fájloknál `closed by peer: 0` hibát okozott vegyes verziójú gépek között.
+- **Azonnali mappaátnevezés, deduplikáció és üres mappák szinkronizálása:** Mappa vagy nagy fájl átnevezésekor a FilePass felismeri a helyben már meglévő (vagy kukában lévő) azonos SHA-256 tartalmat, és **0 bájt hálózati forgalommal** milliszekundumok alatt áthelyezi; az üres mappák és mappa-törlések/átnevezések pedig tisztán szinkronizálódnak (régi üres mappák eltakarításával).
+- **1-az-1 privát partnermappa („Csak ketten”) és automatikus jogosultság-tükrözés:** A társgép kártyán és az új mappa sávban egyetlen kattintással létrehozható két gép közötti exkluzív csere-mappa (`🤝 1-az-1 csere mappa`), amely automatikusan tükrözi a korlátozást a partner gépen is, így egy harmadik gép sosem látja; a mappakártyák pontosan mutatják, mely gépek látják az adott mappát.
+
 ## v0.4.1
 - **Állandó lokális UI port (`127.0.0.1:47831`) és megőrzött token:** A nyitott böngészőfül újraindítás és frissítés után is automatikusan újracsatlakozik (`🔄 Automatikus újracsatlakozás…`), nincs több `ERR_CONNECTION_REFUSED` véletlenszerű portváltás miatt.
 - **Favicon hitelesítés javítása:** A `/favicon.ico` és `/favicon.svg` token nélkül is `200 OK`-val töltődik be (nincs `401 Unauthorized` a böngészőben).
