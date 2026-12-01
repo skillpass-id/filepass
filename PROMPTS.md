@@ -50,4 +50,8 @@ Ez a fájl dokumentálja a projektet létrehozó és továbbfejlesztő kérések
   2. A korábban `selected_peers` módba zárt mappák későbbi módosításai (pl. `shared_all`-ra váltás) nem frissítették a partner gépen tárolt `permissions.json` szabályt.
 - **Javítások (`v0.5.1`):** HLC logikai óra (`logical_clock_ms`) a [src/state.rs](file:///Users/everengine/Documents/AI/AIBootcamp/database/filepass/src/state.rs)-ben, időbélyegzett `FolderScopeUpdate` szinkron és `bump_folder_timestamps`, gyorsított `modified_ms`-ellenőrzött helyi mozgatás, valamint `✏️ Átnevezés` gomb + `POST /api/folders/rename` a felületen.
 
+## 9. SkillPass.ID arculatú profi webes UI (`v0.5.2`)
+- **Kérés:** *"Csináljunk egy profi designt https://skillpass.id/"*
+- **Megvalósítás (`v0.5.2`):** A [src/dashboard.html](file:///Users/everengine/Documents/AI/AIBootcamp/database/filepass/src/dashboard.html) teljes vizuális újratervezése külső CDN-ek nélkül a `https://skillpass.id/` arculatára építve: világos alapértelmezett + sötét + rendszer téma, SkillPass.ID spektrum fejléccsík és lábléc, 4 KPI statisztikai kártya, szekciófülek, maszkolt szinkron kulcs, fájlszűrő kapszulák, valamint egyedi akadálymentes modális párbeszédablakok és toast-értesítések.
+
 

@@ -2,7 +2,9 @@
 
 Titkosított, peer-to-peer fájlszinkronizáló **helyi hálózaton (LAN mDNS) és interneten keresztül**, egyetlen `.env` szinkronizációs kulccsal, Rustban írva.
 
-## Főbb jellemzők (`v0.5.1`)
+## Főbb jellemzők (`v0.5.2`)
+
+- **Profi SkillPass.ID webes felület:** Letisztult világos/sötét/rendszer téma (`https://skillpass.id/` arculat), KPI összegző kártyák, navigációs fülek, maszkolt kulcskezelés, fájlszűrők, alkalmazáson belüli modális párbeszédablakok és toast-értesítések.
 
 - **Dropbox-stílusú folytatható nagyfájl-átvitel (2 GB+):** Tartalom-azonosított `.filepass-partial/` részadat-kezelés (`RequestFileFrom` bájt-offsettel), 256 KiB-os streamelt QUIC blokkok és élő sebességkijelzés — megszakadás esetén onnan folytatja, ahol abbahagyta.
 - **Óraeltérés-biztos, azonnali mappaátnevezés és üres mappák szinkronja:** Monoton HLC logikai óra (`logical_clock_ms`) védi az átnevezéseket több gép közötti óraeltérés esetén is; a nagy fájlokat 0 bájt hálózati forgalommal helyben mozgatja át, és a webes felületről (`✏️ Átnevezés`) is átnevezhetők a mappák.

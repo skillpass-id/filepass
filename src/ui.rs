@@ -754,6 +754,16 @@ mod tests {
         assert!(resp2.contains("ui-test"));
         assert!(resp2.contains("SuperSkiller.com ZRt."));
 
+        let mut s_html = TcpStream::connect(("127.0.0.1", info.port)).await.unwrap();
+        let req_html = format!("GET /?token={} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", info.token);
+        s_html.write_all(req_html.as_bytes()).await.unwrap();
+        let mut out_html = Vec::new();
+        s_html.read_to_end(&mut out_html).await.unwrap();
+        let resp_html = String::from_utf8_lossy(&out_html);
+        assert!(resp_html.starts_with("HTTP/1.1 200"));
+        assert!(resp_html.contains("SkillPass.ID"));
+        assert!(resp_html.contains("FilePass"));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 

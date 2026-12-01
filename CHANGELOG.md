@@ -1,5 +1,10 @@
 # FilePass Változásnapló (Changelog)
 
+## v0.5.2
+- **Profi SkillPass.ID dizájn és felület (`https://skillpass.id/`):** Teljesen megújult, letisztult webes állapotfelület a SkillPass.ID színsémájával, szivárvány-spektrum fejléccsíkkal és hiteles SkillPass.ID lábléccel (*SuperSkiller.com ZRt.*).
+- **Világos / Sötét / Rendszer téma + navigációs fülek:** Alapértelmezett tiszta világos mód és 3-állású témaváltó (`Világos` / `Sötét` / `Rendszer`), ragadós navigációs sáv (*Áttekintés*, *Mappák*, *Fájlok*, *Kuka*, *Névjegy*) és 4 áttekintő KPI kártya.
+- **Korszerű UX részletek:** Maszkolt szinkron kulcs megjelenítő/rejtő gombbal, fájlszűrő kapszulák (*Összes*, *Szinkronizált*, *Folyamatban*, *Csak helyi*), valamint modern alkalmazáson belüli párbeszédablakok és toast-értesítések böngésző felugrók helyett.
+
 ## v0.5.1
 - **Óraeltérés-biztos logikai óra (Hybrid Logical Clock / HLC):** Ha több gép között több másodperces vagy perces rendszeróra-eltérés van, az átnevezett mappák, áthelyezett fájlok és törlések akkor is mindig szigorúan frissebb időbélyeget kapnak (`logical_clock_ms`), így a többi gép sosem írja felül vagy kukázza vissza tévesen a friss módosításokat.
 - **Módosított mappajogosultságok élő szinkronizálása (`FolderScopeUpdate`):** Ha egy korábban korlátozott (`1-az-1` vagy *Kiválasztott gépek*) mappát átállítasz *Közös (minden gép)* vagy más partner-listára, az új beállítás automatikusan továbbterjed a többi gépre (és a mappa tartalmának időbélyegét is frissíti, hogy azonnal megjelenjen).

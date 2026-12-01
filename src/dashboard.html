@@ -1,121 +1,479 @@
 <!DOCTYPE html>
-<html lang="hu">
+<html lang="hu" data-theme="light">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>FilePass — Állapot, Mappák és Jogosultságok</title>
+  <title>FilePass · SkillPass.ID</title>
   <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
   <link rel="shortcut icon" href="/favicon.ico" />
+  <script>
+    (function() {
+      try {
+        var pref = localStorage.getItem('filepass-theme') || 'light';
+        var dark = pref === 'dark' || (pref === 'system' && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
+        document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
+        document.documentElement.setAttribute('data-theme-pref', pref);
+      } catch (_) {}
+    })();
+  </script>
   <style>
     :root {
-      --bg: #0f172a;
-      --panel: #1e293b;
-      --border: #334155;
-      --text: #f8fafc;
-      --muted: #94a3b8;
-      --ok: #22c55e;
-      --warn: #f59e0b;
-      --accent: #38bdf8;
+      --bg: #f8fafc;
+      --card: #ffffff;
+      --subtle: #f1f5f9;
+      --border: #e2e8f0;
+      --border-strong: #cbd5e1;
+      --text: #0f172a;
+      --text-secondary: #334155;
+      --muted: #64748b;
+      --brand: #4f46e5;
+      --brand-hover: #4338ca;
+      --brand-soft: #eef2ff;
+      --brand-border: #c7d2fe;
+      --brand-text: #4338ca;
+      --ok: #16a34a;
+      --ok-soft: #dcfce7;
+      --ok-text: #15803d;
+      --ok-border: #bbf7d0;
+      --warn: #d97706;
+      --warn-soft: #fef3c7;
+      --warn-text: #b45309;
+      --warn-border: #fde68a;
+      --priv: #7c3aed;
+      --priv-soft: #f3e8ff;
+      --priv-text: #6d28d9;
+      --priv-border: #ddd6fe;
+      --danger: #dc2626;
+      --danger-soft: #fee2e2;
+      --nav-bg: rgba(255, 255, 255, 0.86);
+      --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.05);
+      --shadow-md: 0 4px 16px rgba(15, 23, 42, 0.06);
+      --shadow-lg: 0 20px 50px rgba(15, 23, 42, 0.18);
+      --spectrum: linear-gradient(90deg, #7C3AED 0%, #9333EA 18%, #DC2626 36%, #F97316 56%, #FBBF24 78%, #10B981 100%);
+      --radius: 14px;
+      color-scheme: light;
     }
+
+    html[data-theme="dark"] {
+      --bg: #0b1120;
+      --card: #111827;
+      --subtle: #1e293b;
+      --border: #1f2937;
+      --border-strong: #334155;
+      --text: #f8fafc;
+      --text-secondary: #e2e8f0;
+      --muted: #94a3b8;
+      --brand: #6366f1;
+      --brand-hover: #4f46e5;
+      --brand-soft: rgba(99, 102, 241, 0.15);
+      --brand-border: rgba(99, 102, 241, 0.35);
+      --brand-text: #a5b4fc;
+      --ok: #22c55e;
+      --ok-soft: rgba(34, 197, 94, 0.15);
+      --ok-text: #4ade80;
+      --ok-border: rgba(34, 197, 94, 0.3);
+      --warn: #f59e0b;
+      --warn-soft: rgba(245, 158, 11, 0.15);
+      --warn-text: #fbbf24;
+      --warn-border: rgba(245, 158, 11, 0.3);
+      --priv: #a855f7;
+      --priv-soft: rgba(168, 85, 247, 0.16);
+      --priv-text: #d8b4fe;
+      --priv-border: rgba(168, 85, 247, 0.32);
+      --danger: #ef4444;
+      --danger-soft: rgba(239, 68, 68, 0.16);
+      --nav-bg: rgba(17, 24, 39, 0.86);
+      --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.25);
+      --shadow-md: 0 4px 16px rgba(0, 0, 0, 0.3);
+      --shadow-lg: 0 24px 60px rgba(0, 0, 0, 0.6);
+      color-scheme: dark;
+    }
+
     * { box-sizing: border-box; }
+    html, body { margin: 0; padding: 0; min-height: 100%; }
     body {
-      margin: 0;
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
       background: var(--bg);
       color: var(--text);
-      padding: 24px;
       line-height: 1.5;
+      display: flex;
+      flex-direction: column;
+      -webkit-font-smoothing: antialiased;
     }
-    .container { max-width: 1120px; margin: 0 auto; }
+
+    .spectrum-bar {
+      height: 3px;
+      width: 100%;
+      background: var(--spectrum);
+      position: sticky;
+      top: 0;
+      z-index: 50;
+    }
+
+    .topbar {
+      position: sticky;
+      top: 3px;
+      z-index: 40;
+      background: var(--nav-bg);
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
+      border-bottom: 1px solid var(--border);
+    }
+    .topbar-inner {
+      max-width: 1180px;
+      margin: 0 auto;
+      padding: 12px 20px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      min-width: 0;
+    }
+    .brand-logo {
+      width: 36px;
+      height: 36px;
+      flex-shrink: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .brand-logo svg { width: 36px; height: 36px; }
+    .brand-title-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .brand-title {
+      font-size: 17px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      margin: 0;
+    }
+    .brand-sub {
+      font-size: 12px;
+      color: var(--muted);
+    }
+
+    .nav-tabs {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      background: var(--subtle);
+      padding: 4px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      overflow-x: auto;
+      max-width: 100%;
+    }
+    .nav-tab {
+      background: transparent;
+      border: none;
+      color: var(--muted);
+      padding: 6px 11px;
+      border-radius: 7px;
+      font-size: 13px;
+      font-weight: 500;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      white-space: nowrap;
+      transition: all 0.15s ease;
+    }
+    .nav-tab:hover { color: var(--text); background: transparent; }
+    .nav-tab.active {
+      background: var(--card);
+      color: var(--text);
+      box-shadow: var(--shadow-sm);
+    }
+    .tab-count {
+      font-size: 11px;
+      font-weight: 600;
+      padding: 1px 6px;
+      border-radius: 999px;
+      background: var(--subtle);
+      color: var(--muted);
+      font-variant-numeric: tabular-nums;
+    }
+    .nav-tab.active .tab-count {
+      background: var(--brand-soft);
+      color: var(--brand-text);
+    }
+    .update-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 999px;
+      background: var(--brand);
+      display: none;
+    }
+    .update-dot.visible { display: inline-block; }
+
+    .top-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    main.container {
+      flex: 1;
+      width: 100%;
+      max-width: 1180px;
+      margin: 0 auto;
+      padding: 22px 20px 36px;
+    }
+
+    button, .btn {
+      font-family: inherit;
+      background: var(--card);
+      color: var(--text);
+      border: 1px solid var(--border-strong);
+      border-radius: 9px;
+      padding: 7px 13px;
+      font-size: 13px;
+      font-weight: 500;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      transition: background 0.15s ease, border-color 0.15s ease, transform 0.08s ease;
+      white-space: nowrap;
+    }
+    button:hover { background: var(--subtle); }
+    button:active { transform: translateY(1px); }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    button:focus-visible, input:focus-visible, select:focus-visible {
+      outline: 2px solid var(--brand);
+      outline-offset: 2px;
+    }
+    button.primary {
+      background: var(--brand);
+      border-color: var(--brand);
+      color: #ffffff;
+    }
+    button.primary:hover { background: var(--brand-hover); border-color: var(--brand-hover); }
+    button.ghost {
+      background: var(--subtle);
+      border-color: var(--border);
+    }
+    button.ghost:hover { border-color: var(--border-strong); }
+    button.sm { padding: 5px 10px; font-size: 12px; border-radius: 7px; }
+
+    .ico { width: 15px; height: 15px; flex-shrink: 0; }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 2px 9px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+      border: 1px solid transparent;
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+    }
+    .badge.ok { background: var(--ok-soft); color: var(--ok-text); border-color: var(--ok-border); }
+    .badge.warn { background: var(--warn-soft); color: var(--warn-text); border-color: var(--warn-border); }
+    .badge.brand { background: var(--brand-soft); color: var(--brand-text); border-color: var(--brand-border); }
+    .badge.priv { background: var(--priv-soft); color: var(--priv-text); border-color: var(--priv-border); }
+    .badge.off { background: var(--subtle); color: var(--muted); border-color: var(--border); }
+
+    .dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 999px;
+      background: currentColor;
+      display: inline-block;
+    }
+    .dot.pulse { animation: pulse 2s infinite; }
+    @keyframes pulse {
+      0%, 100% { opacity: 1; }
+      50% { opacity: 0.4; }
+    }
+
     .banner {
       display: none;
       align-items: center;
       justify-content: space-between;
       gap: 12px;
-      background: rgba(14, 165, 233, 0.16);
-      border: 1px solid #0284c7;
-      border-radius: 12px;
-      padding: 12px 18px;
-      margin-bottom: 18px;
+      border-radius: var(--radius);
+      padding: 13px 18px;
+      margin-bottom: 16px;
+      border: 1px solid var(--border);
+      background: var(--card);
+      box-shadow: var(--shadow-sm);
     }
     .banner.visible { display: flex; flex-wrap: wrap; }
+    .banner.warn { background: var(--warn-soft); border-color: var(--warn-border); color: var(--warn-text); }
+    .banner.brand { background: var(--brand-soft); border-color: var(--brand-border); }
+    .banner.transfer {
+      flex-direction: column;
+      align-items: stretch;
+      background: var(--card);
+      border-color: var(--brand-border);
+      box-shadow: var(--shadow-md);
+    }
+
     .progress-wrap {
       width: 100%;
       height: 8px;
-      background: #0f172a;
+      background: var(--subtle);
       border-radius: 999px;
       overflow: hidden;
-      margin-top: 8px;
     }
     .progress-bar {
       height: 100%;
-      background: linear-gradient(90deg, #0284c7, #22c55e);
+      background: var(--spectrum);
       width: 0%;
       transition: width 0.25s ease;
     }
-    header {
+
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 14px;
+      margin-bottom: 16px;
+    }
+    .kpi-card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 15px 17px;
+      box-shadow: var(--shadow-sm);
+    }
+    .kpi-label {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--muted);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 6px;
+    }
+    .kpi-value {
+      font-size: 22px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      font-variant-numeric: tabular-nums;
+      line-height: 1.2;
+    }
+    .kpi-sub {
+      font-size: 12px;
+      color: var(--muted);
+      margin-top: 4px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .vault-bar {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 14px 18px;
+      margin-bottom: 18px;
+      box-shadow: var(--shadow-sm);
       display: flex;
       flex-wrap: wrap;
       align-items: center;
       justify-content: space-between;
-      gap: 16px;
-      background: var(--panel);
-      border: 1px solid var(--border);
-      border-radius: 14px;
-      padding: 18px 22px;
-      margin-bottom: 20px;
+      gap: 14px;
     }
-    .brand { display: flex; align-items: center; gap: 14px; }
-    .brand svg { width: 40px; height: 40px; flex-shrink: 0; }
-    .brand h1 { margin: 0; font-size: 20px; }
-    .sub { color: var(--muted); font-size: 13px; }
-    .actions { display: flex; flex-wrap: wrap; gap: 8px; }
-    button {
-      background: #334155;
-      color: var(--text);
-      border: 1px solid #475569;
-      border-radius: 8px;
-      padding: 8px 13px;
+    .vault-info {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 14px;
+      min-width: 0;
+    }
+    .vault-item {
+      display: flex;
+      align-items: center;
+      gap: 7px;
       font-size: 13px;
-      cursor: pointer;
-      font-weight: 500;
+      min-width: 0;
     }
-    button:hover { background: #475569; }
-    button:disabled { opacity: 0.5; cursor: not-allowed; }
-    button.primary { background: #0284c7; border-color: #0369a1; }
-    button.primary:hover { background: #0369a1; }
+    .vault-actions {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+    }
+
     .card {
-      background: var(--panel);
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 18px 20px;
+      margin-bottom: 18px;
+      box-shadow: var(--shadow-sm);
+    }
+    .card-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 12px;
+      margin-bottom: 14px;
+    }
+    .card-title {
+      margin: 0;
+      font-size: 15px;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .sub { color: var(--muted); font-size: 13px; }
+
+    .peers-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(340px, 1fr));
+      gap: 12px;
+    }
+    .peer-card, .folder-card, .release-card, .trash-card {
       border: 1px solid var(--border);
       border-radius: 12px;
-      padding: 16px;
-      margin-bottom: 20px;
-    }
-    .card h2 { margin: 0 0 12px; font-size: 15px; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }
-    .guide-box {
-      background: rgba(15, 23, 42, 0.6);
-      border: 1px solid var(--border);
-      border-radius: 10px;
-      padding: 12px 14px;
-      font-size: 13px;
-      margin-bottom: 14px;
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
-      gap: 10px;
-    }
-    .peer-card, .release-card, .folder-card {
+      padding: 14px 16px;
+      background: var(--subtle);
       display: flex;
       justify-content: space-between;
       align-items: flex-start;
       flex-wrap: wrap;
       gap: 12px;
-      padding: 12px 14px;
+    }
+    .folder-card, .release-card, .trash-card {
+      margin-bottom: 10px;
+      background: var(--bg);
+    }
+    .folder-card:last-child, .release-card:last-child, .trash-card:last-child { margin-bottom: 0; }
+
+    .legend-grid {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 10px;
+      margin-bottom: 16px;
+    }
+    .legend-item {
+      background: var(--subtle);
       border: 1px solid var(--border);
       border-radius: 10px;
-      margin-bottom: 10px;
-      background: rgba(15, 23, 42, 0.5);
+      padding: 10px 12px;
+      font-size: 12px;
     }
-    .folder-controls {
+    .legend-item strong { display: flex; align-items: center; gap: 6px; font-size: 12.5px; margin-bottom: 3px; }
+
+    .controls-row {
       display: flex;
       flex-wrap: wrap;
       align-items: center;
@@ -125,55 +483,75 @@
       display: flex;
       flex-wrap: wrap;
       gap: 8px;
-      margin-top: 6px;
-      font-size: 12px;
+      margin-top: 8px;
+      font-size: 12.5px;
+      align-items: center;
     }
     .peer-checks label {
-      background: #0f172a;
-      border: 1px solid var(--border);
-      padding: 3px 8px;
-      border-radius: 6px;
+      background: var(--card);
+      border: 1px solid var(--border-strong);
+      padding: 4px 10px;
+      border-radius: 8px;
       cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
     }
-    .release-body {
-      margin-top: 6px;
+
+    input[type="search"], input[type="text"], select {
+      font-family: inherit;
+      background: var(--card);
+      color: var(--text);
+      border: 1px solid var(--border-strong);
+      border-radius: 9px;
+      padding: 7px 11px;
       font-size: 13px;
-      color: #cbd5e1;
-      white-space: pre-wrap;
     }
-    .badge {
-      display: inline-block;
-      padding: 3px 8px;
+    input[type="search"] { width: 250px; max-width: 100%; }
+
+    .filter-pills {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+    .pill-btn {
+      padding: 5px 11px;
       border-radius: 999px;
       font-size: 12px;
-      font-weight: 600;
-      background: #334155;
-    }
-    .badge.ok { background: rgba(34, 197, 94, 0.16); color: #4ade80; }
-    .badge.warn { background: rgba(245, 158, 11, 0.16); color: #fbbf24; }
-    .badge.info { background: rgba(56, 189, 248, 0.16); color: #38bdf8; }
-    .badge.priv { background: rgba(168, 85, 247, 0.18); color: #c084fc; }
-    .badge.off { background: rgba(148, 163, 184, 0.15); color: #94a3b8; }
-    .toolbar { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 12px; flex-wrap: wrap; }
-    input[type="search"], input[type="text"], select {
-      background: #0f172a;
-      color: var(--text);
+      background: var(--subtle);
       border: 1px solid var(--border);
-      border-radius: 8px;
-      padding: 8px 12px;
-      font-size: 13px;
+      color: var(--muted);
     }
-    input[type="search"] { width: 280px; max-width: 100%; }
+    .pill-btn.active {
+      background: var(--brand-soft);
+      border-color: var(--brand-border);
+      color: var(--brand-text);
+      font-weight: 600;
+    }
+
+    .table-wrap { overflow-x: auto; }
     table { width: 100%; border-collapse: collapse; font-size: 13px; }
-    th, td { text-align: left; padding: 10px 8px; border-bottom: 1px solid var(--border); }
-    th { color: var(--muted); font-weight: 600; }
-    code {
-      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    th, td { text-align: left; padding: 10px 10px; border-bottom: 1px solid var(--border); }
+    th {
+      color: var(--muted);
       font-size: 12px;
-      background: rgba(15, 23, 42, 0.7);
-      padding: 2px 6px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: .04em;
+    }
+    tr:last-child td { border-bottom: none; }
+    tbody tr:hover { background: var(--subtle); }
+    .td-num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+
+    code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 12px;
+      background: var(--subtle);
+      border: 1px solid var(--border);
+      padding: 2px 7px;
       border-radius: 6px;
     }
+
     .meta-grid {
       display: grid;
       grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
@@ -182,76 +560,253 @@
       font-size: 13px;
     }
     .meta-item {
-      background: rgba(15, 23, 42, 0.5);
+      background: var(--subtle);
       border: 1px solid var(--border);
-      border-radius: 8px;
-      padding: 10px 12px;
+      border-radius: 10px;
+      padding: 11px 14px;
     }
-    .empty { color: var(--muted); font-size: 13px; padding: 8px 0; }
+    .release-body {
+      margin-top: 6px;
+      font-size: 13px;
+      color: var(--text-secondary);
+      white-space: pre-wrap;
+    }
+    .empty { color: var(--muted); font-size: 13px; padding: 10px 0; }
+    .hidden { display: none !important; }
+
+    footer.sp-footer {
+      margin-top: auto;
+      background: #0f172a;
+      color: #cbd5e1;
+      border-top: 1px solid #1e293b;
+      padding: 28px 20px;
+    }
+    .sp-footer-inner {
+      max-width: 1180px;
+      margin: 0 auto;
+      text-align: center;
+      font-size: 13px;
+    }
+    .sp-footer-links {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: center;
+      gap: 10px 18px;
+      margin: 12px 0 16px;
+    }
+    .sp-footer-links a {
+      color: #94a3b8;
+      text-decoration: none;
+      transition: color 0.15s;
+    }
+    .sp-footer-links a:hover { color: #f8fafc; }
+    .sp-footer-legal {
+      border-top: 1px solid #1e293b;
+      padding-top: 14px;
+      font-size: 12px;
+      color: #94a3b8;
+    }
+
+    /* Accessible Modal */
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      z-index: 80;
+      background: rgba(15, 23, 42, 0.58);
+      backdrop-filter: blur(4px);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      padding: 16px;
+    }
+    .modal-backdrop.open { display: flex; }
+    .modal-box {
+      width: 100%;
+      max-width: 440px;
+      background: var(--card);
+      border: 1px solid var(--border-strong);
+      border-radius: 16px;
+      padding: 20px 22px;
+      box-shadow: var(--shadow-lg);
+    }
+    .modal-title { margin: 0 0 6px; font-size: 17px; font-weight: 700; }
+    .modal-desc { margin: 0 0 14px; font-size: 13px; color: var(--muted); }
+    .modal-input { width: 100%; margin-bottom: 10px; padding: 9px 12px; font-size: 14px; }
+    .modal-err { color: var(--danger); font-size: 12.5px; margin-bottom: 10px; min-height: 18px; }
+    .modal-actions { display: flex; justify-content: flex-end; gap: 8px; }
+
+    /* Toast Notifications */
+    .toast-stack {
+      position: fixed;
+      right: 20px;
+      bottom: 20px;
+      z-index: 90;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      max-width: 360px;
+      pointer-events: none;
+    }
+    .toast {
+      pointer-events: auto;
+      background: var(--card);
+      color: var(--text);
+      border: 1px solid var(--border-strong);
+      border-left: 4px solid var(--brand);
+      border-radius: 10px;
+      padding: 11px 14px;
+      font-size: 13px;
+      font-weight: 500;
+      box-shadow: var(--shadow-lg);
+      animation: slideIn 0.18s ease-out;
+    }
+    .toast.ok { border-left-color: var(--ok); }
+    .toast.err { border-left-color: var(--danger); }
+    @keyframes slideIn {
+      from { opacity: 0; transform: translateY(8px); }
+      to { opacity: 1; transform: translateY(0); }
+    }
+
+    @media (max-width: 900px) {
+      .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .legend-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    }
+    @media (max-width: 600px) {
+      .kpi-grid { grid-template-columns: 1fr; }
+      .legend-grid { grid-template-columns: 1fr; }
+      .peers-grid { grid-template-columns: 1fr; }
+      .topbar-inner { padding: 10px 14px; }
+      main.container { padding: 16px 14px 28px; }
+    }
   </style>
 </head>
 <body>
-  <div class="container">
-    <div id="reconnectBanner" class="banner" style="background: rgba(245, 158, 11, 0.16); border-color: #f59e0b;">
+  <div class="spectrum-bar" aria-hidden="true"></div>
+
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <div class="brand-logo" id="logo"></div>
+        <div>
+          <div class="brand-title-row">
+            <h1 class="brand-title">FilePass</h1>
+            <span class="badge brand">SkillPass.ID</span>
+            <span id="appVer" class="badge off">v-</span>
+            <span id="statusBadge" class="badge off"><span class="dot"></span><span>Betöltés…</span></span>
+          </div>
+          <div class="brand-sub">Titkosított P2P fájlszinkron · <strong id="deviceName">-</strong></div>
+        </div>
+      </div>
+
+      <nav class="nav-tabs" aria-label="Fő navigáció">
+        <button class="nav-tab active" data-tab="overview" onclick="switchTab('overview')">Áttekintés</button>
+        <button class="nav-tab" data-tab="folders" onclick="switchTab('folders')">Mappák <span class="tab-count" id="tabCountFolders">0</span></button>
+        <button class="nav-tab" data-tab="files" onclick="switchTab('files')">Fájlok <span class="tab-count" id="tabCountFiles">0</span></button>
+        <button class="nav-tab" data-tab="trash" onclick="switchTab('trash')">Kuka <span class="tab-count" id="tabCountTrash">0</span></button>
+        <button class="nav-tab" data-tab="about" onclick="switchTab('about')">Névjegy <span class="update-dot" id="aboutUpdateDot"></span></button>
+      </nav>
+
+      <div class="top-actions">
+        <button class="ghost" id="themeBtn" onclick="cycleTheme()" title="Téma váltása">
+          <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+          <span id="themeLabel">Világos</span>
+        </button>
+        <button class="primary" onclick="postAction('/api/sync-now', null, 'Szinkronizálás elindítva')">
+          <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>
+          Szinkronizálás
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    <div id="reconnectBanner" class="banner warn" role="status">
       <div>
-        <strong>🔄 Kapcsolat megszakadt a FilePass háttérfolyamattal</strong>
-        <span class="sub"> (valószínűleg újraindítás vagy frissítés zajlik — automatikus újracsatlakozás…)</span>
+        <strong>Kapcsolat megszakadt a FilePass háttérfolyamattal</strong>
+        <span class="sub"> — automatikus újracsatlakozás folyamatban…</span>
       </div>
     </div>
 
-    <div id="updateBanner" class="banner">
+    <div id="updateBanner" class="banner brand" role="region" aria-label="Elérhető frissítés">
       <div>
-        <strong>🎉 Új FilePass verzió érhető el: <span id="bannerVersion">-</span></strong>
-        <span class="sub"> (jelenlegi: <span id="bannerCurrent">-</span>)</span>
+        <strong>Új FilePass verzió érhető el: <span id="bannerVersion">-</span></strong>
+        <span class="sub"> (telepítve: <span id="bannerCurrent">-</span>)</span>
       </div>
-      <div class="actions">
-        <button class="primary" onclick="installLatestFromBanner()">Frissítés most</button>
-        <button onclick="document.getElementById('about').scrollIntoView({behavior:'smooth'})">Újdonságok</button>
+      <div class="controls-row">
+        <button class="primary sm" onclick="installLatestFromBanner()">Frissítés most</button>
+        <button class="sm" onclick="switchTab('about')">Újdonságok</button>
       </div>
     </div>
 
-    <div id="transferBanner" class="banner" style="flex-direction: column; align-items: stretch;">
-      <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px;">
+    <div id="transferBanner" class="banner transfer" role="status">
+      <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 8px;">
         <strong id="transferLabel">Átvitel folyamatban…</strong>
-        <span class="sub" id="transferStats">-</span>
+        <span class="sub" style="font-variant-numeric: tabular-nums;" id="transferStats">-</span>
       </div>
       <div class="progress-wrap"><div class="progress-bar" id="transferBar"></div></div>
     </div>
 
-    <header>
-      <div class="brand">
-        <div id="logo"></div>
-        <div>
-          <h1>FilePass <span id="appVer" class="badge info">v-</span> <span id="statusBadge" class="badge">Betöltés…</span></h1>
-          <div class="sub">
-            Eszköz: <strong id="deviceName">-</strong> · Mappa: <code id="syncDir">-</code> · Kulcs: <code id="syncKey">-</code>
-          </div>
-          <div class="sub" style="margin-top: 4px;">
-            💡 Finder Kedvencekhez adás: kattints a <strong>Mutatás Finderben</strong> gombra, majd nyomd meg a <code>⌃⌘T</code>-t (vagy húzd az oldalsávba).
-          </div>
+    <!-- KPI Cards (Overview) -->
+    <section class="kpi-grid" data-tab-section="overview">
+      <div class="kpi-card">
+        <div class="kpi-label"><span>Aktív társgépek</span><span class="badge off" id="kpiConnKind">-</span></div>
+        <div class="kpi-value" id="kpiPeers">0 / 0</div>
+        <div class="kpi-sub" id="kpiPeersSub">Várakozás kapcsolatra</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label"><span>Mappák</span><span class="badge priv" id="kpiPrivateCount">0 privát</span></div>
+        <div class="kpi-value" id="kpiFolders">0</div>
+        <div class="kpi-sub" id="kpiFoldersSub">Mappaszintű jogosultságok</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label"><span>Fájlok és tárhely</span><span class="badge ok" id="kpiSyncedPct">-</span></div>
+        <div class="kpi-value" id="kpiStorage">0 B</div>
+        <div class="kpi-sub" id="kpiFilesCount">0 fájl indexelve</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label"><span>Utolsó szinkron</span><span class="badge brand">P2P E2EE</span></div>
+        <div class="kpi-value" id="kpiLastSync">—</div>
+        <div class="kpi-sub" id="kpiSyncDirShort">-</div>
+      </div>
+    </section>
+
+    <!-- Vault Key & Quick Actions Bar (Overview) -->
+    <section class="vault-bar" data-tab-section="overview">
+      <div class="vault-info">
+        <div class="vault-item">
+          <span class="sub">Szinkron mappa:</span>
+          <code id="syncDir">-</code>
+        </div>
+        <div class="vault-item">
+          <span class="sub">Szinkron kulcs:</span>
+          <code id="syncKeyMasked">FP-••••-••••-••••-••••</code>
+          <button class="sm ghost" id="toggleKeyBtn" onclick="toggleKeyVisibility()">Mutat</button>
+          <button class="sm" onclick="copyKey()">Másolás</button>
         </div>
       </div>
-      <div class="actions">
-        <button onclick="copyKey()">Kulcs másolása</button>
-        <button class="primary" onclick="postAction('/api/sync-now')">Szinkronizálás most</button>
-        <button id="pauseBtn" onclick="postAction('/api/toggle-pause')">Szüneteltetés</button>
-        <button onclick="postAction('/api/open-folder')">Mappa megnyitása</button>
-        <button onclick="postAction('/api/reveal-folder')">Mutatás Finderben (⌃⌘T)</button>
-        <button onclick="document.getElementById('about').scrollIntoView({behavior:'smooth'})">Névjegy & Verziók</button>
+      <div class="vault-actions">
+        <button class="sm" onclick="postAction('/api/open-folder')">Mappa megnyitása</button>
+        <button class="sm" onclick="postAction('/api/reveal-folder')" title="Finder Kedvencekhez adás: Mutatás, majd ⌃⌘T">Mutatás Finderben (⌃⌘T)</button>
+        <button class="sm" id="pauseBtn" onclick="postAction('/api/toggle-pause')">Szüneteltetés</button>
       </div>
-    </header>
+    </section>
 
-    <div class="card">
-      <h2>Csatlakoztatott és ismert társgépek</h2>
+    <!-- Peers Section (Overview) -->
+    <section class="card" data-tab-section="overview">
+      <div class="card-header">
+        <h2 class="card-title">Csatlakoztatott és ismert társgépek</h2>
+        <span class="sub">Kattints az „1-az-1 csere mappa” gombra egy két gép közötti privát mappához.</span>
+      </div>
       <div id="peersList" class="empty">Betöltés…</div>
-    </div>
+    </section>
 
-    <div class="card">
-      <div class="toolbar">
-        <h2 style="margin: 0;">Mappaszerkezet és jogosultságok</h2>
-        <div class="folder-controls">
-          <input type="text" id="newFolderName" placeholder="Új mappa neve (pl. privat)" />
-          <select id="newFolderMode">
+    <!-- Folders & Permissions Section (Overview + Folders tab) -->
+    <section class="card" data-tab-section="overview folders">
+      <div class="card-header">
+        <h2 class="card-title">Mappaszerkezet és jogosultságok</h2>
+        <div class="controls-row">
+          <input type="text" id="newFolderName" placeholder="Új mappa neve (pl. projekt)" onkeydown="if(event.key==='Enter')createFolder()" />
+          <select id="newFolderMode" aria-label="Új mappa láthatósága">
             <option value="shared_all">🌐 Közös (minden gép)</option>
             <option value="local_only">🔒 Csak ezen a gépen</option>
           </select>
@@ -259,41 +814,69 @@
         </div>
       </div>
 
-      <div class="guide-box">
-        <div><strong>🌐 Közös (Minden gép)</strong><br><span class="sub">Minden azonos kulccsal csatlakoztatott gépre szinkronizálódik (gyökérszinten lévő fájlok is).</span></div>
-        <div><strong>🔒 Csak ezen a gépen (Privát)</strong><br><span class="sub">Csak ezen a gépen marad meg — egyetlen társgép sem látja és nem tölti le.</span></div>
-        <div><strong>🤝 1-az-1 csere mappa</strong><br><span class="sub">Csak ez a gép és egyetlen kiválasztott társgép látja — a másik gépen is automatikusan zárt marad a többiek elől.</span></div>
-        <div><strong>👥 Kiválasztott gépek</strong><br><span class="sub">Csak az általad bepipált partnerekkel szinkronizálódik (választható „Csak olvasás” móddal).</span></div>
+      <div class="legend-grid">
+        <div class="legend-item">
+          <strong>🌐 Közös (Minden gép)</strong>
+          <span class="sub">Minden azonos kulcsú gépre szinkronizálódik.</span>
+        </div>
+        <div class="legend-item">
+          <strong>🔒 Csak ezen a gépen</strong>
+          <span class="sub">Csak helyben marad — társgépek nem látják.</span>
+        </div>
+        <div class="legend-item">
+          <strong>🤝 1-az-1 csere mappa</strong>
+          <span class="sub">Csak ez a gép és egyetlen választott partner látja.</span>
+        </div>
+        <div class="legend-item">
+          <strong>👥 Kiválasztott gépek</strong>
+          <span class="sub">Egyedi partnerlista, opcionális csak-olvasás móddal.</span>
+        </div>
       </div>
 
       <div id="foldersList" class="empty">Betöltés…</div>
-    </div>
+    </section>
 
-    <div class="card">
-      <div class="toolbar">
-        <h2 style="margin: 0;">Fájlok szinkronizálási állapota</h2>
-        <input type="search" id="searchInput" placeholder="Keresés fájlnévre…" oninput="renderFiles()" />
+    <!-- Files Section (Overview + Files tab) -->
+    <section class="card" data-tab-section="overview files">
+      <div class="card-header">
+        <h2 class="card-title">Fájlok szinkronizálási állapota</h2>
+        <div class="controls-row">
+          <div class="filter-pills" role="group" aria-label="Fájlszűrő">
+            <button class="pill-btn active" data-filter="all" onclick="setFileFilter('all')">Összes</button>
+            <button class="pill-btn" data-filter="synced" onclick="setFileFilter('synced')">Szinkronizált</button>
+            <button class="pill-btn" data-filter="pending" onclick="setFileFilter('pending')">Folyamatban</button>
+            <button class="pill-btn" data-filter="local" onclick="setFileFilter('local')">Csak helyi</button>
+          </div>
+          <input type="search" id="searchInput" placeholder="Keresés fájlnévre…" oninput="renderFiles()" />
+        </div>
       </div>
-      <table>
-        <thead>
-          <tr>
-            <th>Fájl</th>
-            <th>Méret</th>
-            <th>Szinkron állapot</th>
-          </tr>
-        </thead>
-        <tbody id="filesBody"></tbody>
-      </table>
-    </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Fájl</th>
+              <th class="td-num">Méret</th>
+              <th>Szinkron állapot</th>
+            </tr>
+          </thead>
+          <tbody id="filesBody"></tbody>
+        </table>
+      </div>
+    </section>
 
-    <div class="card">
-      <h2>Biztonságos kuka (<code>.filepass-trash</code>)</h2>
+    <!-- Trash Section (Trash tab) -->
+    <section class="card hidden" data-tab-section="trash">
+      <div class="card-header">
+        <h2 class="card-title">Biztonságos kuka (<code>.filepass-trash</code>)</h2>
+        <span class="sub">A távolról törölt vagy felülírt fájlok 1 kattintással visszaállíthatók.</span>
+      </div>
       <div id="trashList" class="empty">Üres</div>
-    </div>
+    </section>
 
-    <div class="card" id="about">
-      <div class="toolbar">
-        <h2 style="margin: 0;">Névjegy és verziókezelés</h2>
+    <!-- About & Versions Section (About tab) -->
+    <section class="card hidden" id="about" data-tab-section="about">
+      <div class="card-header">
+        <h2 class="card-title">Névjegy és verziókezelés</h2>
         <button id="checkUpdatesBtn" onclick="checkUpdates()">Frissítések keresése</button>
       </div>
 
@@ -304,15 +887,53 @@
         <div class="meta-item"><div class="sub">Weboldal / GitHub</div><strong id="metaRepo">-</strong></div>
       </div>
 
-      <div id="updateMessage" class="sub" style="margin-bottom: 10px;"></div>
+      <div id="updateMessage" class="sub" style="margin-bottom: 12px;"></div>
       <div id="releasesList" class="empty">Kiadások betöltése a GitHubról…</div>
+    </section>
+  </main>
+
+  <footer class="sp-footer">
+    <div class="sp-footer-inner">
+      <p style="margin: 0; font-weight: 600; color: #f8fafc;">© 2026 SkillPass.ID · FilePass P2P</p>
+      <div class="sp-footer-links">
+        <a href="https://skillpass.id/" target="_blank" rel="noopener">SkillPass.ID Portál</a>
+        <a href="https://skillpass.id/hu/adatvedelem" target="_blank" rel="noopener">Adatvédelmi tájékoztató</a>
+        <a href="https://skillpass.id/hu/aszf" target="_blank" rel="noopener">ÁSZF</a>
+        <a href="https://skillpass.id/hu/etikai-kodex" target="_blank" rel="noopener">Etikai Kódex</a>
+        <a href="https://skillpass.id/hu/impresszum" target="_blank" rel="noopener">Impresszum</a>
+        <a href="https://github.com/skillpass-id/filepass" target="_blank" rel="noopener">GitHub</a>
+      </div>
+      <div class="sp-footer-legal">
+        Fejlesztő és adatkezelő: SuperSkiller.com ZRt., 1054 Budapest, Szabadság tér 7., adószám: 25561942-2-41, képviselő: Kerek István.
+      </div>
+    </div>
+  </footer>
+
+  <!-- Accessible Modal Dialog -->
+  <div id="modalBackdrop" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="modalTitle" onclick="if(event.target===this)closeModal()">
+    <div class="modal-box">
+      <h3 class="modal-title" id="modalTitle">-</h3>
+      <p class="modal-desc" id="modalDesc"></p>
+      <input type="text" id="modalInput" class="modal-input hidden" />
+      <div class="modal-err" id="modalErr"></div>
+      <div class="modal-actions">
+        <button onclick="closeModal()">Mégse</button>
+        <button class="primary" id="modalConfirmBtn" onclick="submitModal()">Rendben</button>
+      </div>
     </div>
   </div>
+
+  <!-- Toast Notification Stack -->
+  <div id="toastStack" class="toast-stack" aria-live="polite"></div>
 
   <script>
     const TOKEN = new URLSearchParams(window.location.search).get('token') || '';
     let latestData = null;
     let editingFolder = null;
+    let keyVisible = false;
+    let fileFilter = 'all';
+    let activeTab = window.location.hash === '#about' ? 'about' : 'overview';
+    let modalHandler = null;
 
     const LOGO_SVG = `{{FAVICON_SVG}}`;
     document.getElementById('logo').innerHTML = LOGO_SVG;
@@ -328,20 +949,125 @@
       return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
     }
 
-    function connBadge(peer) {
-      if (!peer.online) return '<span class="badge off">⚪ Offline</span>';
-      if (peer.connection_kind === 'lan') return '<span class="badge ok">⚡ Helyi hálózat (LAN)</span>';
-      if (peer.connection_kind === 'direct') return '<span class="badge ok">🌐 Internet P2P</span>';
-      return '<span class="badge warn">🔁 Relay</span>';
+    function showToast(msg, variant = 'info') {
+      const stack = document.getElementById('toastStack');
+      const item = document.createElement('div');
+      item.className = 'toast ' + (variant === 'ok' ? 'ok' : variant === 'err' ? 'err' : '');
+      item.textContent = msg;
+      stack.appendChild(item);
+      setTimeout(() => {
+        item.style.opacity = '0';
+        item.style.transition = 'opacity 0.2s';
+        setTimeout(() => item.remove(), 220);
+      }, 3400);
     }
 
-    async function postAction(path, body = null) {
+    // Theme Switcher (Light -> Dark -> System)
+    function applyTheme(pref) {
+      const dark = pref === 'dark' || (pref === 'system' && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
+      document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
+      document.documentElement.setAttribute('data-theme-pref', pref);
+      try { localStorage.setItem('filepass-theme', pref); } catch (_) {}
+      const labels = { light: 'Világos', dark: 'Sötét', system: 'Rendszer' };
+      const lbl = document.getElementById('themeLabel');
+      if (lbl) lbl.textContent = labels[pref] || 'Világos';
+    }
+
+    function cycleTheme() {
+      const cur = document.documentElement.getAttribute('data-theme-pref') || 'light';
+      const next = cur === 'light' ? 'dark' : cur === 'dark' ? 'system' : 'light';
+      applyTheme(next);
+    }
+
+    if (window.matchMedia) {
+      window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => {
+        if ((document.documentElement.getAttribute('data-theme-pref') || 'light') === 'system') {
+          applyTheme('system');
+        }
+      });
+    }
+    applyTheme(document.documentElement.getAttribute('data-theme-pref') || 'light');
+
+    // Tab Navigation
+    function switchTab(tab) {
+      activeTab = tab;
+      document.querySelectorAll('.nav-tab').forEach(btn => {
+        btn.classList.toggle('active', btn.getAttribute('data-tab') === tab);
+      });
+      document.querySelectorAll('[data-tab-section]').forEach(sec => {
+        const list = (sec.getAttribute('data-tab-section') || '').split(/\s+/);
+        sec.classList.toggle('hidden', !list.includes(tab));
+      });
+    }
+    switchTab(activeTab);
+
+    // Accessible Modal Helpers
+    function openModal({ title, desc, withInput = false, defaultValue = '', confirmLabel = 'Rendben', onConfirm }) {
+      document.getElementById('modalTitle').textContent = title;
+      document.getElementById('modalDesc').textContent = desc;
+      document.getElementById('modalErr').textContent = '';
+      document.getElementById('modalConfirmBtn').textContent = confirmLabel;
+      const inp = document.getElementById('modalInput');
+      if (withInput) {
+        inp.classList.remove('hidden');
+        inp.value = defaultValue;
+      } else {
+        inp.classList.add('hidden');
+        inp.value = '';
+      }
+      modalHandler = async () => {
+        const val = inp.value;
+        const err = await onConfirm(val);
+        if (err) {
+          document.getElementById('modalErr').textContent = err;
+          return;
+        }
+        closeModal();
+      };
+      document.getElementById('modalBackdrop').classList.add('open');
+      setTimeout(() => (withInput ? inp : document.getElementById('modalConfirmBtn')).focus(), 20);
+    }
+
+    function closeModal() {
+      document.getElementById('modalBackdrop').classList.remove('open');
+      modalHandler = null;
+    }
+
+    function submitModal() {
+      if (modalHandler) modalHandler();
+    }
+
+    document.addEventListener('keydown', e => {
+      const open = document.getElementById('modalBackdrop').classList.contains('open');
+      if (!open) return;
+      if (e.key === 'Escape') closeModal();
+      if (e.key === 'Enter' && document.activeElement === document.getElementById('modalInput')) {
+        e.preventDefault();
+        submitModal();
+      }
+    });
+
+    function connBadge(peer) {
+      if (!peer.online) return '<span class="badge off"><span class="dot"></span>Offline</span>';
+      if (peer.connection_kind === 'lan') return '<span class="badge ok"><span class="dot pulse"></span>Helyi hálózat (LAN)</span>';
+      if (peer.connection_kind === 'direct') return '<span class="badge ok"><span class="dot pulse"></span>Internet P2P</span>';
+      return '<span class="badge warn"><span class="dot pulse"></span>Relay</span>';
+    }
+
+    function restoreTrashItem(idx) {
+      if (!latestData || !latestData.trash || !latestData.trash[idx]) return;
+      const t = latestData.trash[idx];
+      postAction('/api/trash/restore', { stamp: t.stamp, rel_path: t.rel_path }, `Visszaállítva: ${t.rel_path}`);
+    }
+
+    async function postAction(path, body = null, okMsg = null) {
       try {
         const res = await fetch(path + '?token=' + encodeURIComponent(TOKEN), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', 'X-FilePass-Token': TOKEN },
           body: body ? JSON.stringify(body) : '{}'
         });
+        if (res.ok && okMsg) showToast(okMsg, 'ok');
         await loadDashboard();
         return res;
       } catch (_) {
@@ -350,44 +1076,73 @@
       }
     }
 
+    function toggleKeyVisibility() {
+      keyVisible = !keyVisible;
+      document.getElementById('toggleKeyBtn').textContent = keyVisible ? 'Elrejt' : 'Mutat';
+      renderKey();
+    }
+
+    function renderKey() {
+      if (!latestData) return;
+      const el = document.getElementById('syncKeyMasked');
+      el.textContent = keyVisible ? latestData.key : 'FP-••••-••••-••••-••••';
+    }
+
     async function copyKey() {
       if (!latestData) return;
-      await navigator.clipboard.writeText(latestData.key);
-      alert('Kulcs kimásolva: ' + latestData.key);
+      try {
+        await navigator.clipboard.writeText(latestData.key);
+        showToast('Szinkron kulcs vágólapra másolva!', 'ok');
+      } catch (_) {
+        showToast('Nem sikerült a másolás.', 'err');
+      }
     }
 
     async function createFolder() {
-      const name = document.getElementById('newFolderName').value.trim();
+      const inp = document.getElementById('newFolderName');
+      const name = inp.value.trim();
       const rawMode = document.getElementById('newFolderMode').value;
-      if (!name) return;
+      if (!name) {
+        showToast('Adj meg egy mappanevet!', 'err');
+        inp.focus();
+        return;
+      }
       let mode = rawMode;
       let allowed_peers = [];
       if (rawMode.startsWith('peer:')) {
         mode = 'selected_peers';
         allowed_peers = [rawMode.slice(5)];
       }
-      await postAction('/api/folders/create', { name, mode, allowed_peers });
-      document.getElementById('newFolderName').value = '';
+      const res = await postAction('/api/folders/create', { name, mode, allowed_peers }, `Mappa létrehozva: ${name}`);
+      if (res && res.ok) inp.value = '';
     }
 
-    async function createOneOnOneFolder(peerIdx) {
+    function createOneOnOneFolder(peerIdx) {
       if (!latestData || !latestData.peers || !latestData.peers[peerIdx]) return;
       const peer = latestData.peers[peerIdx];
       const suggested = 'Csere - ' + peer.device_name.replace(/[\\/]+/g, '-').trim();
-      const raw = prompt(`Add meg az 1-az-1 csere mappa nevét (csak ${latestData.device_name} és ${peer.device_name} között lesz szinkronizálva):`, suggested);
-      if (!raw) return;
-      const name = raw.replace(/[\\/]+/g, '-').trim();
-      if (!name) return;
-      await postAction('/api/folders/create', {
-        name,
-        mode: 'selected_peers',
-        allowed_peers: [peer.endpoint_id]
+      openModal({
+        title: '1-az-1 csere mappa létrehozása',
+        desc: `Kizárólag ${latestData.device_name} és ${peer.device_name} között lesz látható és szinkronizálva.`,
+        withInput: true,
+        defaultValue: suggested,
+        confirmLabel: 'Létrehozás',
+        onConfirm: async (raw) => {
+          const name = raw.replace(/[\\/]+/g, '-').trim();
+          if (!name) return 'A mappanév nem lehet üres.';
+          const res = await postAction('/api/folders/create', {
+            name,
+            mode: 'selected_peers',
+            allowed_peers: [peer.endpoint_id]
+          }, `1-az-1 csere mappa létrehozva: ${name}`);
+          return res && !res.ok ? 'Nem sikerült létrehozni a mappát.' : null;
+        }
       });
     }
 
     function updateNewFolderModes(data) {
       const sel = document.getElementById('newFolderMode');
-      if (!sel) return;
+      if (!sel || document.activeElement === sel) return;
       const prev = sel.value;
       const opts = [
         '<option value="shared_all">🌐 Közös (minden gép)</option>',
@@ -409,25 +1164,34 @@
         return;
       }
       editingFolder = null;
-      await postAction('/api/permissions/set', { folder: folderName, mode, allowed_peers: [], read_only_peers: [] });
+      await postAction('/api/permissions/set', { folder: folderName, mode, allowed_peers: [], read_only_peers: [] }, `Jogosultság frissítve: ${folderName}`);
     }
 
-    async function renameFolder(idx) {
+    function renameFolder(idx) {
       if (!latestData || !latestData.folders || !latestData.folders[idx]) return;
       const folder = latestData.folders[idx];
-      const raw = prompt(`Add meg a(z) "${folder.name}" mappa új nevét:`, folder.name);
-      if (!raw) return;
-      const newName = raw.replace(/[\\/]+/g, '/').replace(/^\/+|\/+$/g, '').trim();
-      if (!newName || newName === folder.name) return;
-      const res = await postAction('/api/folders/rename', { old_name: folder.name, new_name: newName });
-      if (res && !res.ok) {
-        try {
-          const err = await res.json();
-          alert('Átnevezési hiba: ' + (err.error || res.statusText));
-        } catch (_) {
-          alert('Átnevezési hiba: ' + res.statusText);
+      openModal({
+        title: 'Mappa átnevezése',
+        desc: `Add meg a(z) „${folder.name}” mappa új nevét. A jogosultsági beállítások is automatikusan átkerülnek.`,
+        withInput: true,
+        defaultValue: folder.name,
+        confirmLabel: 'Átnevezés',
+        onConfirm: async (raw) => {
+          const newName = raw.replace(/[\\/]+/g, '/').replace(/^\/+|\/+$/g, '').trim();
+          if (!newName) return 'A mappanév nem lehet üres.';
+          if (newName === folder.name) return null;
+          const res = await postAction('/api/folders/rename', { old_name: folder.name, new_name: newName }, `Mappa átnevezve: ${newName}`);
+          if (res && !res.ok) {
+            try {
+              const err = await res.json();
+              return err.error || res.statusText;
+            } catch (_) {
+              return res.statusText || 'Átnevezési hiba';
+            }
+          }
+          return null;
         }
-      }
+      });
     }
 
     async function saveSelectedPeers(folderName, idx) {
@@ -441,7 +1205,7 @@
         mode: 'selected_peers',
         allowed_peers,
         read_only_peers
-      });
+      }, `Partnerlista elmentve: ${folderName}`);
     }
 
     async function checkUpdates() {
@@ -456,6 +1220,7 @@
         });
         if (res.ok) {
           await loadDashboard();
+          showToast('Frissítések ellenőrizve.', 'ok');
         }
       } catch (_) {
         document.getElementById('reconnectBanner').classList.add('visible');
@@ -470,35 +1235,52 @@
       installVersion(latestData.update.latest_version, true);
     }
 
-    async function installVersion(tag, isUpgrade) {
+    function installVersion(tag, isUpgrade) {
       const verb = isUpgrade ? 'frissíteni' : 'visszaállni';
-      if (!confirm(`Biztosan szeretnél ${verb} erre a verzióra: ${tag}? A FilePass letölti, ellenőrzi a SHA-256 aláírást, majd újraindul.`)) {
-        return;
-      }
-      const msgEl = document.getElementById('updateMessage');
-      msgEl.textContent = `Letöltés és telepítés folyamatban (${tag})…`;
-      try {
-        const res = await fetch('/api/updates/install?token=' + encodeURIComponent(TOKEN), {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'X-FilePass-Token': TOKEN },
-          body: JSON.stringify({ tag })
-        });
-        const json = await res.json();
-        if (!res.ok || !json.ok) {
-          msgEl.textContent = 'Hiba a telepítéskor: ' + (json.error || res.statusText);
-          return;
+      openModal({
+        title: `FilePass ${tag}`,
+        desc: `Biztosan szeretnél ${verb} erre a verzióra (${tag})? A FilePass letölti a binárist, ellenőrzi a SHA-256 aláírást, majd újraindul.`,
+        withInput: false,
+        confirmLabel: isUpgrade ? 'Frissítés indítása' : 'Visszaállítás',
+        onConfirm: async () => {
+          const msgEl = document.getElementById('updateMessage');
+          msgEl.textContent = `Letöltés és telepítés folyamatban (${tag})…`;
+          showToast(`Telepítés folyamatban (${tag})…`, 'info');
+          try {
+            const res = await fetch('/api/updates/install?token=' + encodeURIComponent(TOKEN), {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', 'X-FilePass-Token': TOKEN },
+              body: JSON.stringify({ tag })
+            });
+            const json = await res.json();
+            if (!res.ok || !json.ok) {
+              msgEl.textContent = 'Hiba a telepítéskor: ' + (json.error || res.statusText);
+              showToast('Telepítési hiba.', 'err');
+              return null;
+            }
+            msgEl.textContent = `Sikeres telepítés (${json.installed})! A FilePass újraindul…`;
+            document.getElementById('updateBanner').classList.remove('visible');
+            showToast(`Sikeres telepítés (${json.installed})! Újraindulás…`, 'ok');
+          } catch (e) {
+            msgEl.textContent = 'Hiba a telepítéskor: ' + e;
+          }
+          return null;
         }
-        msgEl.textContent = `✅ Sikeres telepítés (${json.installed})! A FilePass újraindul… Nyisd meg újra a menüsáv ikonról a friss felületet.`;
-        document.getElementById('updateBanner').classList.remove('visible');
-      } catch (e) {
-        msgEl.textContent = 'Hiba a telepítéskor: ' + e;
-      }
+      });
+    }
+
+    function setFileFilter(mode) {
+      fileFilter = mode;
+      document.querySelectorAll('.pill-btn').forEach(b => {
+        b.classList.toggle('active', b.getAttribute('data-filter') === mode);
+      });
+      renderFiles();
     }
 
     function renderFolders(data) {
       const el = document.getElementById('foldersList');
       if (!data.folders || !data.folders.length) {
-        el.innerHTML = '<div class="empty">Még nincs almappa a szinkron mappában. Hozz létre egyet fent (pl. <code>privat</code> vagy <code>kozos</code>)!</div>';
+        el.innerHTML = '<div class="empty">Még nincs almappa a szinkron mappában. Hozz létre egyet fent!</div>';
         return;
       }
       el.innerHTML = data.folders.map((f, idx) => {
@@ -510,10 +1292,10 @@
           const allowed = f.visibility.allowed_peers || [];
           const names = f.visible_on_peers.length ? f.visible_on_peers.join(', ') : 'nincs kiválasztott társ';
           if (allowed.length === 1) {
-            badge = `<span class="badge info">🤝 Csak ketten: ${escapeHtml(data.device_name)} ↔ ${escapeHtml(names)}</span>`;
+            badge = `<span class="badge brand">🤝 Csak ketten: ${escapeHtml(data.device_name)} ↔ ${escapeHtml(names)}</span>`;
           } else {
             const peerSuffix = f.visible_on_peers.length ? ', ' + escapeHtml(names) : ' (nincs kiválasztott társ)';
-            badge = `<span class="badge info">👥 Csak ezek a gépek: ${escapeHtml(data.device_name)}${peerSuffix}</span>`;
+            badge = `<span class="badge brand">👥 Csak ezek a gépek: ${escapeHtml(data.device_name)}${peerSuffix}</span>`;
           }
         }
 
@@ -523,7 +1305,7 @@
           const curAllowed = f.visibility.allowed_peers || [];
           const curRo = f.visibility.read_only_peers || [];
           peerEditor = `
-            <div style="width: 100%; margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--border);">
+            <div style="width: 100%; margin-top: 8px; padding-top: 10px; border-top: 1px solid var(--border);">
               <div class="sub">Válaszd ki, mely társgépek lássák a(z) <code>${escapeHtml(f.name)}</code> mappát:</div>
               <div class="peer-checks">
                 ${data.peers.map(p => `
@@ -536,7 +1318,7 @@
                     Csak olvasás
                   </label>
                 `).join('')}
-                <button class="primary" onclick="saveSelectedPeers('${escapeHtml(f.name)}', ${idx})">Jogosultság mentése</button>
+                <button class="primary sm" onclick="saveSelectedPeers('${escapeHtml(f.name)}', ${idx})">Mentés</button>
               </div>
             </div>
           `;
@@ -547,11 +1329,11 @@
             <div>
               <strong>📁 ${escapeHtml(f.name)}</strong>
               <span class="sub"> · ${f.file_count} fájl · ${fmtBytes(f.total_bytes)}</span>
-              <div style="margin-top: 4px;">${badge}</div>
+              <div style="margin-top: 5px;">${badge}</div>
             </div>
-            <div class="folder-controls">
-              <button onclick="renameFolder(${idx})">✏️ Átnevezés</button>
-              <select onchange="setFolderMode('${escapeHtml(f.name)}', this.value)">
+            <div class="controls-row">
+              <button class="sm" onclick="renameFolder(${idx})">Átnevezés</button>
+              <select onchange="setFolderMode('${escapeHtml(f.name)}', this.value)" aria-label="Mappa láthatósága">
                 <option value="shared_all" ${mode === 'shared_all' ? 'selected' : ''}>🌐 Közös (minden gép)</option>
                 <option value="local_only" ${mode === 'local_only' ? 'selected' : ''}>🔒 Csak ezen a gépen</option>
                 <option value="selected_peers" ${isEditingPeers ? 'selected' : ''}>👥 Kiválasztott gépek…</option>
@@ -570,20 +1352,34 @@
         tbody.innerHTML = '<tr><td colspan="3" class="empty">Még nincs fájl a szinkronizált mappában.</td></tr>';
         return;
       }
-      const filtered = latestData.files.filter(f => f.path.toLowerCase().includes(q));
+      const filtered = latestData.files.filter(f => {
+        if (!f.path.toLowerCase().includes(q)) return false;
+        if (fileFilter === 'local') return f.local_only;
+        if (fileFilter === 'synced') return !f.local_only && f.total_peers > 0 && f.synced_peers === f.total_peers;
+        if (fileFilter === 'pending') return !f.local_only && (f.total_peers === 0 || f.synced_peers < f.total_peers);
+        return true;
+      });
+      if (!filtered.length) {
+        tbody.innerHTML = '<tr><td colspan="3" class="empty">Nincs a szűrésnek megfelelő fájl.</td></tr>';
+        return;
+      }
       tbody.innerHTML = filtered.map(f => {
+        const slashIdx = f.path.lastIndexOf('/');
+        const nameHtml = slashIdx >= 0
+          ? `<span class="sub">${escapeHtml(f.path.slice(0, slashIdx + 1))}</span><strong>${escapeHtml(f.path.slice(slashIdx + 1))}</strong>`
+          : `<strong>${escapeHtml(f.path)}</strong>`;
         let badge = '';
         if (f.local_only) {
-          badge = '<span class="badge priv">🔒 Csak ezen a gépen (Privát)</span>';
+          badge = '<span class="badge priv">🔒 Csak ezen a gépen</span>';
         } else if (f.total_peers === 0) {
-          badge = '<span class="badge off">📁 Várakozik társgépre</span>';
+          badge = '<span class="badge off">Várakozik társgépre</span>';
         } else if (f.synced_peers === f.total_peers) {
-          badge = `<span class="badge ok">✅ Mindenhol szinkronizálva (${f.synced_peers}/${f.total_peers} társ)</span>`;
+          badge = `<span class="badge ok">✓ Szinkronizálva (${f.synced_peers}/${f.total_peers})</span>`;
         } else {
           const miss = f.missing_peers.join(', ');
-          badge = `<span class="badge warn">🔄 Részben (${f.synced_peers}/${f.total_peers}) — vár: ${escapeHtml(miss)}</span>`;
+          badge = `<span class="badge warn">Folyamatban (${f.synced_peers}/${f.total_peers}) · vár: ${escapeHtml(miss)}</span>`;
         }
-        return `<tr><td><code>${escapeHtml(f.path)}</code></td><td>${fmtBytes(f.size)}</td><td>${badge}</td></tr>`;
+        return `<tr><td>${nameHtml}</td><td class="td-num">${fmtBytes(f.size)}</td><td>${badge}</td></tr>`;
       }).join('');
     }
 
@@ -597,12 +1393,15 @@
       document.getElementById('metaRepo').textContent = `${upd.repo} · ${meta.website}`;
 
       const banner = document.getElementById('updateBanner');
+      const dot = document.getElementById('aboutUpdateDot');
       if (upd.update_available && upd.latest_version) {
         document.getElementById('bannerVersion').textContent = upd.latest_version;
         document.getElementById('bannerCurrent').textContent = meta.version;
         banner.classList.add('visible');
+        dot.classList.add('visible');
       } else {
         banner.classList.remove('visible');
+        dot.classList.remove('visible');
       }
 
       const msgEl = document.getElementById('updateMessage');
@@ -611,13 +1410,13 @@
       } else if (upd.last_checked_ms > 0) {
         const dt = new Date(upd.last_checked_ms).toLocaleTimeString('hu-HU');
         msgEl.textContent = upd.update_available
-          ? `Új verzió elérhető (${upd.latest_version}) — utoljára ellenőrizve: ${dt}`
-          : `Naprakész (${meta.version}) — utoljára ellenőrizve: ${dt}`;
+          ? `Új verzió elérhető (${upd.latest_version}) — ellenőrizve: ${dt}`
+          : `Naprakész (${meta.version}) — ellenőrizve: ${dt}`;
       }
 
       const relEl = document.getElementById('releasesList');
       if (!upd.releases || !upd.releases.length) {
-        relEl.innerHTML = '<div class="empty">Még nincs letöltött kiadási lista. Kattints a "Frissítések keresése" gombra!</div>';
+        relEl.innerHTML = '<div class="empty">Még nincs letöltött kiadási lista. Kattints a „Frissítések keresése” gombra!</div>';
         return;
       }
 
@@ -627,21 +1426,21 @@
         if (r.is_current) {
           badge = '<span class="badge ok">✓ Telepített (jelenlegi)</span>';
         } else if (r.is_newer) {
-          badge = '<span class="badge info">⬆️ Újabb verzió</span>';
+          badge = '<span class="badge brand">Újabb verzió</span>';
           if (r.has_asset) {
-            actionBtn = `<button class="primary" onclick="installVersion('${escapeHtml(r.tag)}', true)">Frissítés erre</button>`;
+            actionBtn = `<button class="primary sm" onclick="installVersion('${escapeHtml(r.tag)}', true)">Frissítés erre</button>`;
           }
         } else if (r.is_older && r.has_asset) {
-          actionBtn = `<button onclick="installVersion('${escapeHtml(r.tag)}', false)">Visszaállás erre</button>`;
+          actionBtn = `<button class="sm" onclick="installVersion('${escapeHtml(r.tag)}', false)">Visszaállás erre</button>`;
         }
         const notes = r.body ? escapeHtml(r.body) : 'Nincs leírás ehhez a kiadáshoz.';
         return `
           <div class="release-card">
             <div style="flex: 1;">
-              <div>
+              <div class="controls-row">
                 <strong>${escapeHtml(r.name || r.tag)}</strong>
                 <code>${escapeHtml(r.tag)}</code>
-                ${r.published_at ? `<span class="sub"> · ${escapeHtml(r.published_at)}</span>` : ''}
+                ${r.published_at ? `<span class="sub">${escapeHtml(r.published_at)}</span>` : ''}
                 ${badge}
               </div>
               <div class="release-body">${notes}</div>
@@ -667,6 +1466,39 @@
       document.getElementById('transferBar').style.width = `${pct}%`;
     }
 
+    function renderKpis(data) {
+      const peers = data.peers || [];
+      const onlinePeers = peers.filter(p => p.online);
+      const lanCount = onlinePeers.filter(p => p.connection_kind === 'lan').length;
+      document.getElementById('kpiPeers').textContent = `${onlinePeers.length} / ${peers.length}`;
+      document.getElementById('kpiPeersSub').textContent = onlinePeers.length
+        ? onlinePeers.map(p => p.device_name).join(', ')
+        : 'Várakozás kapcsolatra';
+      document.getElementById('kpiConnKind').textContent = lanCount > 0 ? `${lanCount} LAN` : (onlinePeers.length > 0 ? 'P2P' : 'Offline');
+      document.getElementById('kpiConnKind').className = 'badge ' + (onlinePeers.length > 0 ? 'ok' : 'off');
+
+      const folders = data.folders || [];
+      const privCount = folders.filter(f => f.only_local || (f.visibility && f.visibility.mode === 'selected_peers')).length;
+      document.getElementById('kpiFolders').textContent = `${folders.length}`;
+      document.getElementById('kpiPrivateCount').textContent = `${privCount} korlátozott`;
+      document.getElementById('kpiFoldersSub').textContent = `${folders.length - privCount} közös · ${privCount} privát / partner`;
+
+      const files = data.files || [];
+      const totalBytes = files.reduce((acc, f) => acc + (f.size || 0), 0);
+      const shareable = files.filter(f => !f.local_only && f.total_peers > 0);
+      const synced = shareable.filter(f => f.synced_peers === f.total_peers).length;
+      document.getElementById('kpiStorage').textContent = fmtBytes(totalBytes);
+      document.getElementById('kpiFilesCount').textContent = `${files.length} fájl indexelve`;
+      document.getElementById('kpiSyncedPct').textContent = shareable.length ? `${synced}/${shareable.length} szinkron` : `${files.length} helyi`;
+
+      document.getElementById('kpiLastSync').textContent = data.status.last_sync || '—';
+      document.getElementById('kpiSyncDirShort').textContent = data.device_name;
+
+      document.getElementById('tabCountFolders').textContent = folders.length;
+      document.getElementById('tabCountFiles').textContent = files.length;
+      document.getElementById('tabCountTrash').textContent = (data.trash || []).length;
+    }
+
     async function loadDashboard() {
       try {
         const res = await fetch('/api/dashboard?token=' + encodeURIComponent(TOKEN), {
@@ -679,28 +1511,33 @@
 
         document.getElementById('deviceName').textContent = data.device_name;
         document.getElementById('syncDir').textContent = data.sync_dir;
-        document.getElementById('syncKey').textContent = data.key;
+        renderKey();
+
         const sb = document.getElementById('statusBadge');
-        sb.textContent = data.status.state_label;
+        const dotCls = data.status.paused ? 'dot' : (data.status.connected_peers > 0 ? 'dot pulse' : 'dot');
+        sb.innerHTML = `<span class="${dotCls}"></span><span>${escapeHtml(data.status.state_label)}</span>`;
         sb.className = 'badge ' + (data.status.paused ? 'warn' : (data.status.connected_peers > 0 ? 'ok' : 'off'));
         document.getElementById('pauseBtn').textContent = data.status.paused ? 'Folytatás' : 'Szüneteltetés';
 
+        renderKpis(data);
         renderTransfer(data.active_transfer);
         updateNewFolderModes(data);
 
         const peersEl = document.getElementById('peersList');
         if (!data.peers.length) {
-          peersEl.innerHTML = '<div class="empty">Még nem csatlakozott más gép. Telepítsd a másik gépre és add meg a fenti kulcsot!</div>';
+          peersEl.className = 'empty';
+          peersEl.innerHTML = 'Még nem csatlakozott más gép. Telepítsd a másik gépre és add meg a fenti kulcsot!';
         } else {
+          peersEl.className = 'peers-grid';
           peersEl.innerHTML = data.peers.map((p, idx) => `
             <div class="peer-card">
               <div>
                 <strong>${escapeHtml(p.device_name)}</strong>
-                <span class="sub"> · <code>${escapeHtml(p.short_id)}</code> · ${p.file_count} fájl</span>
+                <div class="sub" style="margin-top: 3px;"><code>${escapeHtml(p.short_id)}</code> · ${p.file_count} fájl</div>
               </div>
-              <div class="folder-controls">
+              <div class="controls-row">
                 ${connBadge(p)}
-                <button onclick="createOneOnOneFolder(${idx})">🤝 1-az-1 csere mappa</button>
+                <button class="sm" onclick="createOneOnOneFolder(${idx})">🤝 1-az-1 csere mappa</button>
               </div>
             </div>
           `).join('');
@@ -716,10 +1553,10 @@
         if (!data.trash.length) {
           trashEl.innerHTML = '<div class="empty">Nincs törölt fájl a kukában.</div>';
         } else {
-          trashEl.innerHTML = data.trash.map(t => `
-            <div class="peer-card">
+          trashEl.innerHTML = data.trash.map((t, idx) => `
+            <div class="trash-card">
               <div><code>${escapeHtml(t.rel_path)}</code> <span class="sub">(${escapeHtml(t.stamp)} · ${fmtBytes(t.size)})</span></div>
-              <button onclick="postAction('/api/trash/restore', {stamp: '${escapeHtml(t.stamp)}', rel_path: '${escapeHtml(t.rel_path)}'})">Visszaállítás</button>
+              <button class="sm" onclick="restoreTrashItem(${idx})">Visszaállítás</button>
             </div>
           `).join('');
         }
