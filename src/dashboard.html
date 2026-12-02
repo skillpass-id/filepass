@@ -736,9 +736,17 @@
         <span class="sub"> (telepítve: <span id="bannerCurrent">-</span>)</span>
       </div>
       <div class="controls-row">
-        <button class="primary sm" onclick="installLatestFromBanner()">Frissítés most</button>
+        <button id="bannerInstallBtn" class="primary sm" onclick="installLatestFromBanner()">Frissítés most</button>
         <button class="sm" onclick="switchTab('about')">Újdonságok</button>
       </div>
+    </div>
+
+    <div id="updateProgressBanner" class="banner transfer" role="status" aria-live="polite">
+      <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 8px;">
+        <strong id="updateProgressLabel">Frissítés folyamatban…</strong>
+        <span class="sub" style="font-variant-numeric: tabular-nums;" id="updateProgressPct">0%</span>
+      </div>
+      <div class="progress-wrap"><div class="progress-bar" id="updateProgressBar"></div></div>
     </div>
 
     <div id="transferBanner" class="banner transfer" role="status">
@@ -1348,8 +1356,10 @@
 
     async function checkUpdates() {
       const btn = document.getElementById('checkUpdatesBtn');
+      const msgEl = document.getElementById('updateMessage');
       btn.disabled = true;
       btn.textContent = 'Keresés…';
+      if (msgEl) msgEl.textContent = 'GitHub kiadások ellenőrzése…';
       try {
         const res = await fetch('/api/updates/check?token=' + encodeURIComponent(TOKEN), {
           method: 'POST',
@@ -1357,8 +1367,15 @@
           body: '{}'
         });
         if (res.ok) {
+          const upd = await res.json();
           await loadDashboard();
-          showToast('Frissítések ellenőrizve.', 'ok');
+          if (upd.update_available && upd.latest_version) {
+            showToast(`Új verzió elérhető: ${upd.latest_version}!`, 'info');
+          } else {
+            showToast(`Nincs újabb verzió (naprakész: v${upd.current_version}).`, 'ok');
+          }
+        } else {
+          showToast('Nem sikerült ellenőrizni a frissítéseket.', 'err');
         }
       } catch (_) {
         document.getElementById('reconnectBanner').classList.add('visible');
@@ -1369,11 +1386,15 @@
     }
 
     function installLatestFromBanner() {
-      if (!latestData || !latestData.update.latest_version) return;
+      if (!latestData || !latestData.update.latest_version || latestData.update.installing) return;
       installVersion(latestData.update.latest_version, true);
     }
 
     function installVersion(tag, isUpgrade) {
+      if (latestData && latestData.update && latestData.update.installing) {
+        showToast('A frissítés már folyamatban van.', 'info');
+        return;
+      }
       const verb = isUpgrade ? 'frissíteni' : 'visszaállni';
       openModal({
         title: `FilePass ${tag}`,
@@ -1382,8 +1403,7 @@
         confirmLabel: isUpgrade ? 'Frissítés indítása' : 'Visszaállítás',
         onConfirm: async () => {
           const msgEl = document.getElementById('updateMessage');
-          msgEl.textContent = `Letöltés és telepítés folyamatban (${tag})…`;
-          showToast(`Telepítés folyamatban (${tag})…`, 'info');
+          if (msgEl) msgEl.textContent = `Frissítés indítása (${tag})…`;
           try {
             const res = await fetch('/api/updates/install?token=' + encodeURIComponent(TOKEN), {
               method: 'POST',
@@ -1392,15 +1412,15 @@
             });
             const json = await res.json();
             if (!res.ok || !json.ok) {
-              msgEl.textContent = 'Hiba a telepítéskor: ' + (json.error || res.statusText);
-              showToast('Telepítési hiba.', 'err');
+              if (msgEl) msgEl.textContent = 'Hiba a telepítéskor: ' + (json.error || res.statusText);
+              showToast(json.error || 'Telepítési hiba.', 'err');
               return null;
             }
-            msgEl.textContent = `Sikeres telepítés (${json.installed})! A FilePass újraindul…`;
-            document.getElementById('updateBanner').classList.remove('visible');
-            showToast(`Sikeres telepítés (${json.installed})! Újraindulás…`, 'ok');
+            showToast(`Frissítés elindítva (${tag}) — folyamatjelző aktív.`, 'info');
+            await loadDashboard();
           } catch (e) {
-            msgEl.textContent = 'Hiba a telepítéskor: ' + e;
+            if (msgEl) msgEl.textContent = 'Hiba a telepítéskor: ' + e;
+            showToast('Kapcsolódási hiba a telepítés indításakor.', 'err');
           }
           return null;
         }
@@ -1546,6 +1566,21 @@
 
       const banner = document.getElementById('updateBanner');
       const dot = document.getElementById('aboutUpdateDot');
+      const bannerBtn = document.getElementById('bannerInstallBtn');
+      const progBanner = document.getElementById('updateProgressBanner');
+      if (upd.installing) {
+        progBanner.classList.add('visible');
+        const pct = Math.max(0, Math.min(100, upd.install_progress_pct ?? 5));
+        document.getElementById('updateProgressLabel').textContent = upd.install_stage || 'Frissítés folyamatban…';
+        document.getElementById('updateProgressPct').textContent = `${pct}%`;
+        document.getElementById('updateProgressBar').style.width = `${pct}%`;
+      } else {
+        progBanner.classList.remove('visible');
+      }
+      if (bannerBtn) {
+        bannerBtn.disabled = !!upd.installing;
+        bannerBtn.textContent = upd.installing ? 'Telepítés…' : 'Frissítés most';
+      }
       if (upd.update_available && upd.latest_version) {
         document.getElementById('bannerVersion').textContent = upd.latest_version;
         document.getElementById('bannerCurrent').textContent = meta.version;
@@ -1557,8 +1592,13 @@
       }
 
       const msgEl = document.getElementById('updateMessage');
-      if (upd.last_error) {
+      if (upd.installing) {
+        const pct = Math.max(0, Math.min(100, upd.install_progress_pct ?? 5));
+        msgEl.textContent = `${upd.install_stage || 'Frissítés folyamatban…'} (${pct}%)`;
+      } else if (upd.last_error) {
         msgEl.textContent = 'Frissítési hiba: ' + upd.last_error;
+      } else if (upd.install_stage && upd.install_progress_pct === 100) {
+        msgEl.textContent = upd.install_stage;
       } else if (upd.last_checked_ms > 0) {
         const dt = new Date(upd.last_checked_ms).toLocaleTimeString('hu-HU');
         msgEl.textContent = upd.update_available
@@ -1572,6 +1612,7 @@
         return;
       }
 
+      const disabledAttr = upd.installing ? 'disabled' : '';
       relEl.innerHTML = upd.releases.map(r => {
         let badge = '<span class="badge off">Korábbi verzió</span>';
         let actionBtn = '';
@@ -1580,10 +1621,10 @@
         } else if (r.is_newer) {
           badge = '<span class="badge brand">Újabb verzió</span>';
           if (r.has_asset) {
-            actionBtn = `<button class="primary sm" onclick="installVersion('${escapeHtml(r.tag)}', true)">Frissítés erre</button>`;
+            actionBtn = `<button class="primary sm" ${disabledAttr} onclick="installVersion('${escapeHtml(r.tag)}', true)">Frissítés erre</button>`;
           }
         } else if (r.is_older && r.has_asset) {
-          actionBtn = `<button class="sm" onclick="installVersion('${escapeHtml(r.tag)}', false)">Visszaállás erre</button>`;
+          actionBtn = `<button class="sm" ${disabledAttr} onclick="installVersion('${escapeHtml(r.tag)}', false)">Visszaállás erre</button>`;
         }
         const notes = r.body ? escapeHtml(r.body) : 'Nincs leírás ehhez a kiadáshoz.';
         return `

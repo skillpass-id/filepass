@@ -25,7 +25,7 @@ use crate::state::{
 };
 use crate::updater::{
     CURRENT_VERSION, InstallOutcome, UpdateStatus, check_updates_status, current_target_triple,
-    install_release_tag,
+    install_release_tag_with_progress,
 };
 
 const DASHBOARD_HTML: &str = include_str!("dashboard.html");
@@ -479,46 +479,73 @@ async fn handle_http(
             let req: InstallUpdateReq = serde_json::from_slice(&body)?;
             {
                 let mut upd = dash.updater.write().await;
-                upd.installing = true;
-                upd.last_error = None;
-            }
-            match install_release_tag(&dash.cfg.update_repo, &req.tag).await {
-                Ok(outcome) => {
-                    let (installed, restarting) = match outcome {
-                        InstallOutcome::Installed(tag) => (tag, true),
-                        InstallOutcome::AlreadyUpToDate(tag) => (tag, false),
-                    };
-                    let payload = serde_json::to_vec(&serde_json::json!({
-                        "ok": true,
-                        "installed": installed,
-                        "restarting": restarting
-                    }))?;
-                    write_resp(&mut stream, "200 OK", "application/json; charset=utf-8", &payload).await?;
-
-                    if restarting {
-                        let flag = Arc::clone(&dash.restart_flag);
-                        let tx = dash.cmd_tx.clone();
-                        tokio::spawn(async move {
-                            tokio::time::sleep(Duration::from_millis(400)).await;
-                            flag.store(true, Ordering::SeqCst);
-                            let _ = tx.send(EngineCommand::Shutdown).await;
-                        });
-                    }
-                }
-                Err(e) => {
-                    let msg = format!("{e:#}");
-                    {
-                        let mut upd = dash.updater.write().await;
-                        upd.installing = false;
-                        upd.last_error = Some(msg.clone());
-                    }
+                if upd.installing {
                     let payload = serde_json::to_vec(&serde_json::json!({
                         "ok": false,
-                        "error": msg
+                        "error": "A frissítés már folyamatban van."
                     }))?;
-                    write_resp(&mut stream, "500 Internal Server Error", "application/json; charset=utf-8", &payload).await?;
+                    write_resp(&mut stream, "409 Conflict", "application/json; charset=utf-8", &payload).await?;
+                    return Ok(());
                 }
+                upd.installing = true;
+                upd.last_error = None;
+                upd.install_stage = Some(format!("Frissítés előkészítése ({})…", req.tag));
+                upd.install_progress_pct = Some(2);
             }
+
+            let dash_upd = Arc::clone(&dash);
+            let repo = dash.cfg.update_repo.clone();
+            let tag = req.tag.clone();
+
+            tokio::spawn(async move {
+                let (ptx, mut prx) = tokio::sync::mpsc::unbounded_channel::<(String, Option<u8>)>();
+                let dash_progress = Arc::clone(&dash_upd);
+                let progress_task = tokio::spawn(async move {
+                    while let Some((stage, pct)) = prx.recv().await {
+                        let mut upd = dash_progress.updater.write().await;
+                        upd.install_stage = Some(stage);
+                        upd.install_progress_pct = pct;
+                    }
+                });
+
+                let res = install_release_tag_with_progress(&repo, &tag, Some(ptx)).await;
+                let _ = progress_task.await;
+
+                match res {
+                    Ok(InstallOutcome::Installed(installed_tag)) => {
+                        {
+                            let mut upd = dash_upd.updater.write().await;
+                            upd.install_stage = Some(format!(
+                                "Sikeres telepítés ({installed_tag})! A FilePass most újraindul…"
+                            ));
+                            upd.install_progress_pct = Some(100);
+                        }
+                        tokio::time::sleep(Duration::from_millis(650)).await;
+                        dash_upd.restart_flag.store(true, Ordering::SeqCst);
+                        let _ = dash_upd.cmd_tx.send(EngineCommand::Shutdown).await;
+                    }
+                    Ok(InstallOutcome::AlreadyUpToDate(cur)) => {
+                        let mut upd = dash_upd.updater.write().await;
+                        upd.installing = false;
+                        upd.install_stage = Some(format!("Már a legújabb verzió fut ({cur})."));
+                        upd.install_progress_pct = Some(100);
+                    }
+                    Err(e) => {
+                        let mut upd = dash_upd.updater.write().await;
+                        upd.installing = false;
+                        upd.install_stage = None;
+                        upd.install_progress_pct = None;
+                        upd.last_error = Some(format!("{e:#}"));
+                    }
+                }
+            });
+
+            let payload = serde_json::to_vec(&serde_json::json!({
+                "ok": true,
+                "started": true,
+                "tag": req.tag
+            }))?;
+            write_resp(&mut stream, "202 Accepted", "application/json; charset=utf-8", &payload).await?;
         }
         _ => {
             write_resp(&mut stream, "404 Not Found", "text/plain", b"Not Found").await?;

@@ -35,6 +35,8 @@ pub struct UpdateStatus {
     pub update_available: bool,
     pub last_checked_ms: u64,
     pub installing: bool,
+    pub install_stage: Option<String>,
+    pub install_progress_pct: Option<u8>,
     pub last_error: Option<String>,
     pub releases: Vec<ReleaseInfo>,
 }
@@ -49,6 +51,8 @@ impl UpdateStatus {
             update_available: false,
             last_checked_ms: 0,
             installing: false,
+            install_stage: None,
+            install_progress_pct: None,
             last_error: None,
             releases: Vec::new(),
         }
@@ -283,8 +287,29 @@ pub fn should_skip_latest_install(latest_tag: &str, current_version: &str) -> bo
     compare_versions(latest_tag, current_version) != Ordering::Greater
 }
 
-/// Downloads, SHA-256 verifies, and installs the given release tag (or `"latest"`).
-pub async fn install_release_tag(repo: &str, requested_tag: &str) -> Result<InstallOutcome> {
+fn emit_install_progress(
+    tx: Option<&tokio::sync::mpsc::UnboundedSender<(String, Option<u8>)>>,
+    stage: &str,
+    pct: Option<u8>,
+) {
+    if let Some(tx) = tx {
+        let _ = tx.send((stage.to_string(), pct));
+    }
+}
+
+/// Downloads, SHA-256 verifies, and installs the given release tag (or `"latest"`),
+/// streaming live download/verification/installation progress into `progress_tx` when supplied.
+pub async fn install_release_tag_with_progress(
+    repo: &str,
+    requested_tag: &str,
+    progress_tx: Option<tokio::sync::mpsc::UnboundedSender<(String, Option<u8>)>>,
+) -> Result<InstallOutcome> {
+    emit_install_progress(
+        progress_tx.as_ref(),
+        &format!("Kiadás adatainak lekérése ({requested_tag})…"),
+        Some(5),
+    );
+
     let releases = fetch_releases(repo).await?;
     let is_latest = requested_tag.eq_ignore_ascii_case("latest");
     let target_release = if is_latest {
@@ -313,15 +338,56 @@ pub async fn install_release_tag(repo: &str, requested_tag: &str) -> Result<Inst
 
     let client = http_client()?;
     let archive_name = target_archive_name();
-    let archive_bytes = client
+    emit_install_progress(
+        progress_tx.as_ref(),
+        &format!("Csomag letöltése ({})…", target_release.tag),
+        Some(10),
+    );
+
+    let mut resp = client
         .get(asset_url)
         .send()
         .await?
-        .error_for_status()?
-        .bytes()
-        .await?;
+        .error_for_status()?;
+    let total_len = resp.content_length();
+    let mut archive_bytes = total_len.map(|n| Vec::with_capacity(n as usize)).unwrap_or_default();
+    let mut last_reported_pct: u8 = 10;
+    let mut last_report_at = std::time::Instant::now();
+
+    while let Some(chunk) = resp.chunk().await? {
+        archive_bytes.extend_from_slice(&chunk);
+        if let Some(tx) = progress_tx.as_ref() {
+            let pct = match total_len {
+                Some(total) if total > 0 => {
+                    let ratio = (archive_bytes.len() as f64) / (total as f64);
+                    (10.0 + ratio * 65.0).clamp(10.0, 75.0) as u8
+                }
+                _ => 40,
+            };
+            if pct >= last_reported_pct.saturating_add(2)
+                || last_report_at.elapsed() >= std::time::Duration::from_millis(200)
+            {
+                last_reported_pct = pct;
+                last_report_at = std::time::Instant::now();
+                let mb_done = archive_bytes.len() as f64 / (1024.0 * 1024.0);
+                let label = match total_len {
+                    Some(total) if total > 0 => {
+                        let mb_total = total as f64 / (1024.0 * 1024.0);
+                        format!("Letöltés ({}): {:.1} / {:.1} MB…", target_release.tag, mb_done, mb_total)
+                    }
+                    _ => format!("Letöltés ({}): {:.1} MB…", target_release.tag, mb_done),
+                };
+                emit_install_progress(Some(tx), &label, Some(pct));
+            }
+        }
+    }
 
     if let Some(cs_url) = &target_release.checksums_url {
+        emit_install_progress(
+            progress_tx.as_ref(),
+            "SHA-256 aláírás ellenőrzése…",
+            Some(82),
+        );
         let cs_text = client
             .get(cs_url)
             .send()
@@ -331,6 +397,12 @@ pub async fn install_release_tag(repo: &str, requested_tag: &str) -> Result<Inst
             .await?;
         verify_checksum(&archive_bytes, &archive_name, &cs_text)?;
     }
+
+    emit_install_progress(
+        progress_tx.as_ref(),
+        "Kicsomagolás és bináris cseréje…",
+        Some(92),
+    );
 
     let tmp_dir = std::env::temp_dir().join(format!("filepass_update_{}", now_unix_ms()));
     fs::create_dir_all(&tmp_dir)?;
@@ -343,7 +415,17 @@ pub async fn install_release_tag(repo: &str, requested_tag: &str) -> Result<Inst
     replace_executable(&extracted_bin, &current_exe)?;
 
     let _ = fs::remove_dir_all(&tmp_dir);
+    emit_install_progress(
+        progress_tx.as_ref(),
+        &format!("Telepítés kész ({})! Újraindítás folyamatban…", target_release.tag),
+        Some(100),
+    );
     Ok(InstallOutcome::Installed(target_release.tag.clone()))
+}
+
+/// Downloads, SHA-256 verifies, and installs the given release tag (or `"latest"`).
+pub async fn install_release_tag(repo: &str, requested_tag: &str) -> Result<InstallOutcome> {
+    install_release_tag_with_progress(repo, requested_tag, None).await
 }
 
 fn extract_binary(archive_path: &Path, tmp_dir: &Path) -> Result<PathBuf> {

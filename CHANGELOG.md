@@ -1,5 +1,9 @@
 # FilePass Változásnapló (Changelog)
 
+## v0.5.5
+- **Nem blokkoló, élő fázisjelzős frissítés (`#updateProgressBanner`):** A webes felületen a *„Frissítés indítása”* / *„Visszaállás”* gomb azonnal elindul, bezárja a megerősítő ablakot, letiltja a dupla kattintást, és élő folyamatjelző sávval mutatja minden lépést (*Kiadás lekérése → Letöltés MB / % → SHA-256 ellenőrzés → Kicsomagolás és csere → Újraindulás*).
+- **Egyértelmű frissítés-ellenőrzés visszajelzés:** A *„Frissítések keresése”* gomb pontos toast és szöveges visszajelzést ad (*„Nincs újabb verzió (naprakész)”* vagy *„Új verzió elérhető”*).
+
 ## v0.5.4
 - **Windows frissítés (`filepass update`) és újratelepítés javítása:** Megszüntetve az a hiba, hogy a Windowsos frissítő újraindításkor `taskkill`-lel önmagát is leállította (most csak a többi `filepass.exe` folyamatot állítja le `PID ne` szűrővel), a futó bináris cseréje egyedi `.old.<timestamp>` tartalékkal működik, és az `install.ps1` telepítés/újratelepítés előtt tisztán leállítja a háttérfolyamatot.
 - **Teljes eltávolítás (`filepass uninstall`, `uninstall.ps1`, `uninstall.sh`):** Egyparancsos program-eltávolítás a szinkronizált fájlok (`~/FilePass`) biztonságos megőrzésével (opcionális `--purge` / `-Purge` kapcsolóval a konfigurációhoz is).
