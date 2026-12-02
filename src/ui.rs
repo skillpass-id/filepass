@@ -12,8 +12,8 @@ use tokio::net::{TcpListener, TcpStream};
 use walkdir::WalkDir;
 
 use crate::config::{
-    dashboard_url_file_path, env_file_path, permissions_file_path, state_file_path,
-    ui_token_file_path,
+    apply_new_sync_key, dashboard_url_file_path, env_file_path, permissions_file_path,
+    state_file_path, ui_token_file_path,
 };
 use crate::engine::{DashboardHandle, EngineCommand, EngineStatus};
 use crate::permissions::{FolderPermissions, FolderVisibility, normalize_folder_key};
@@ -131,6 +131,14 @@ struct CreateFolderReq {
 struct RenameFolderReq {
     old_name: String,
     new_name: String,
+}
+
+#[derive(Deserialize)]
+struct SetKeyReq {
+    #[serde(default)]
+    key: String,
+    #[serde(default)]
+    generate: bool,
 }
 
 fn rename_folder_sync(
@@ -344,6 +352,41 @@ async fn handle_http(
         ("POST", "/api/reveal-folder") => {
             reveal_in_file_manager(&dash.cfg.sync_dir);
             write_resp(&mut stream, "200 OK", "application/json", b"{\"ok\":true}").await?;
+        }
+        ("POST", "/api/key/set") => {
+            let req: SetKeyReq = serde_json::from_slice(&body)?;
+            let raw_key = if req.generate || req.key.trim().is_empty() {
+                None
+            } else {
+                Some(req.key.as_str())
+            };
+            match apply_new_sync_key(&dash.cfg, raw_key) {
+                Ok((next_cfg, changed)) => {
+                    let payload = serde_json::to_vec(&serde_json::json!({
+                        "ok": true,
+                        "key": next_cfg.key,
+                        "restarting": changed
+                    }))?;
+                    write_resp(&mut stream, "200 OK", "application/json; charset=utf-8", &payload).await?;
+
+                    if changed {
+                        let flag = Arc::clone(&dash.restart_flag);
+                        let tx = dash.cmd_tx.clone();
+                        tokio::spawn(async move {
+                            tokio::time::sleep(Duration::from_millis(350)).await;
+                            flag.store(true, Ordering::SeqCst);
+                            let _ = tx.send(EngineCommand::Shutdown).await;
+                        });
+                    }
+                }
+                Err(e) => {
+                    let payload = serde_json::to_vec(&serde_json::json!({
+                        "ok": false,
+                        "error": format!("{e:#}")
+                    }))?;
+                    write_resp(&mut stream, "400 Bad Request", "application/json; charset=utf-8", &payload).await?;
+                }
+            }
         }
         ("POST", "/api/permissions/set") => {
             let req: SetPermissionReq = serde_json::from_slice(&body)?;
@@ -763,6 +806,22 @@ mod tests {
         assert!(resp_html.starts_with("HTTP/1.1 200"));
         assert!(resp_html.contains("SkillPass.ID"));
         assert!(resp_html.contains("FilePass"));
+
+        // Invalid key returns 400 JSON without mutating configuration
+        let bad_body = br#"{"key":"BAD"}"#;
+        let mut s_bad_key = TcpStream::connect(("127.0.0.1", info.port)).await.unwrap();
+        let req_bad_key = format!(
+            "POST /api/key/set?token={} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            info.token,
+            bad_body.len(),
+            std::str::from_utf8(bad_body).unwrap()
+        );
+        s_bad_key.write_all(req_bad_key.as_bytes()).await.unwrap();
+        let mut out_bad_key = Vec::new();
+        s_bad_key.read_to_end(&mut out_bad_key).await.unwrap();
+        let resp_bad_key = String::from_utf8_lossy(&out_bad_key);
+        assert!(resp_bad_key.starts_with("HTTP/1.1 400"));
+        assert!(resp_bad_key.contains("\"ok\":false"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

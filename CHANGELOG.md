@@ -1,5 +1,10 @@
 # FilePass Változásnapló (Changelog)
 
+## v0.5.3
+- **Szinkron kulcs beállítása / cseréje a webes felületről:** A felső sávban új **„Kulcs beállítása”** gomb és párbeszédablak (`POST /api/key/set`) érhető el, amellyel telepítés után bármikor beilleszthető egy másik gép `FP-...` kulcsa vagy generálható új kulcs — mentéskor automatikusan törlődnek a régi társ-gyorsítótárak és újraindul a háttérfolyamat.
+- **Kérdésmentes (Zero-Prompt) telepítés:** Sem Windows (`install.ps1`), sem macOS/Linux (`install.sh`) nem kér kulcsot a terminálban; a telepítés azonnal lefut és elindítja a programot, a másik géphez való csatlakozás pedig kényelmesen a webes UI-ból vagy a tálca menüből történik.
+- **Operációs rendszerhez igazított fájlmegnyitás gomb:** Windows-on *„Mutatás Intézőben”*, macOS-en *„Mutatás Finderben (⌃⌘T)”*, Linuxon *„Mutatás Fájlkezelőben”* felirat jelenik meg.
+
 ## v0.5.2
 - **Profi SkillPass.ID dizájn és felület (`https://skillpass.id/`):** Teljesen megújult, letisztult webes állapotfelület a SkillPass.ID színsémájával, szivárvány-spektrum fejléccsíkkal és hiteles SkillPass.ID lábléccel (*SuperSkiller.com ZRt.*).
 - **Világos / Sötét / Rendszer téma + navigációs fülek:** Alapértelmezett tiszta világos mód és 3-állású témaváltó (`Világos` / `Sötét` / `Rendszer`), ragadós navigációs sáv (*Áttekintés*, *Mappák*, *Fájlok*, *Kuka*, *Névjegy*) és 4 áttekintő KPI kártya.

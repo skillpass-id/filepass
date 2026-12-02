@@ -98,11 +98,7 @@ case ":${PATH}:" in
 esac
 
 if [ ! -f "${CONFIG_DIR}/.env" ]; then
-  if [ -r /dev/tty ] && [ -w /dev/tty ]; then
-    "${BIN_DIR}/${BIN_NAME}" init < /dev/tty > /dev/tty 2>&1
-  else
-    "${BIN_DIR}/${BIN_NAME}" init --auto
-  fi
+  "${BIN_DIR}/${BIN_NAME}" init --auto
 else
   echo ">>> Meglévő konfiguráció megtartva: ${CONFIG_DIR}/.env"
 fi
@@ -123,6 +119,10 @@ if [ -n "${CURRENT_KEY}" ]; then
 fi
 echo " Szinkron mappa  : ${HOME}/FilePass"
 echo " Konfiguráció    : ${CONFIG_DIR}/.env"
+echo ""
+echo " Másik géphez csatlakozás:"
+echo "   Nyisd meg a webes felületet (\`filepass ui\` vagy a tálca ikon),"
+echo "   és kattints a „Kulcs beállítása” gombra!"
 echo ""
 echo " További Mac / Linux gépre telepítés:"
 echo "   curl -fsSL https://raw.githubusercontent.com/${REPO}/main/install.sh | sh"

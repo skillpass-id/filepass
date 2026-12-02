@@ -10,8 +10,7 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::platform::macos::{ActivationPolicy, EventLoopBuilderExtMacOS};
 use winit::window::WindowId;
 
-use crate::auth::{format_key, generate_sync_key, normalize_key};
-use crate::config::{Config, Role};
+use crate::config::{Config, apply_new_sync_key};
 use crate::engine::{EngineCommand, EngineStatus};
 use crate::places::{open_in_file_manager, open_url};
 use crate::updater::CURRENT_VERSION;
@@ -332,40 +331,26 @@ fn prompt_change_key(cfg: &Config) -> Option<Config> {
             .map(str::trim)
             .unwrap_or("");
 
-        let mut next = cfg.clone();
-        if button == "Új generálása" {
-            let new_key = generate_sync_key();
-            next.normalized_key = normalize_key(&new_key).ok()?;
-            next.key = new_key;
-            next.role = Role::Host;
+        let raw_opt = if button == "Új generálása" {
+            None
         } else if button == "Mentés" {
             let raw = stdout
                 .split("text returned:")
                 .nth(1)
                 .map(str::trim)
                 .unwrap_or("");
-            if raw.is_empty() {
-                let new_key = generate_sync_key();
-                next.normalized_key = normalize_key(&new_key).ok()?;
-                next.key = new_key;
-                next.role = Role::Host;
-            } else {
-                let norm = normalize_key(raw).ok()?;
-                next.key = format_key(&norm);
-                next.normalized_key = norm;
-                next.role = Role::Peer;
-            }
+            if raw.is_empty() { None } else { Some(raw) }
         } else {
             return None;
-        }
+        };
 
-        if next.save_env().is_ok() {
-            copy_to_clipboard(&next.key);
-            notify_os("FilePass", &format!("Új kulcs mentve és másolva: {}", next.key));
-            Some(next)
-        } else {
-            None
+        let (next, changed) = apply_new_sync_key(cfg, raw_opt).ok()?;
+        if !changed {
+            return None;
         }
+        copy_to_clipboard(&next.key);
+        notify_os("FilePass", &format!("Új kulcs mentve és másolva: {}", next.key));
+        Some(next)
     }
 
     #[cfg(target_os = "windows")]
@@ -386,23 +371,16 @@ fn prompt_change_key(cfg: &Config) -> Option<Config> {
         if raw == cfg.key {
             return None;
         }
-        let mut next = cfg.clone();
-        if raw.is_empty() {
-            let new_key = generate_sync_key();
-            next.normalized_key = normalize_key(&new_key).ok()?;
-            next.key = new_key;
-            next.role = Role::Host;
-        } else {
-            let norm = normalize_key(&raw).ok()?;
-            next.key = format_key(&norm);
-            next.normalized_key = norm;
-            next.role = Role::Peer;
-        }
-        if next.save_env().is_ok() {
-            copy_to_clipboard(&next.key);
-            Some(next)
-        } else {
+        let raw_opt = if raw.is_empty() {
             None
+        } else {
+            Some(raw.as_str())
+        };
+        let (next, changed) = apply_new_sync_key(cfg, raw_opt).ok()?;
+        if !changed {
+            return None;
         }
+        copy_to_clipboard(&next.key);
+        Some(next)
     }
 }

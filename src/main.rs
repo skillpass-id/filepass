@@ -284,15 +284,16 @@ fn run_update_cli(version: Option<String>) -> Result<()> {
 
 fn restart_into_current_exe() -> Result<()> {
     let exe = std::env::current_exe()?;
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
-        let err = std::process::Command::new(exe).exec();
+        let err = std::process::Command::new(exe).args(&args).exec();
         Err(err.into())
     }
     #[cfg(windows)]
     {
-        let _ = std::process::Command::new(exe).spawn()?;
+        let _ = std::process::Command::new(exe).args(&args).spawn()?;
         Ok(())
     }
 }

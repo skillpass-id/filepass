@@ -782,11 +782,12 @@
           <code id="syncKeyMasked">FP-••••-••••-••••-••••</code>
           <button class="sm ghost" id="toggleKeyBtn" onclick="toggleKeyVisibility()">Mutat</button>
           <button class="sm" onclick="copyKey()">Másolás</button>
+          <button class="sm primary" onclick="openSetKeyModal()">Kulcs beállítása</button>
         </div>
       </div>
       <div class="vault-actions">
         <button class="sm" onclick="postAction('/api/open-folder')">Mappa megnyitása</button>
-        <button class="sm" onclick="postAction('/api/reveal-folder')" title="Finder Kedvencekhez adás: Mutatás, majd ⌃⌘T">Mutatás Finderben (⌃⌘T)</button>
+        <button class="sm" id="revealFolderBtn" onclick="postAction('/api/reveal-folder')" title="Mappa megjelenítése a fájlkezelőben">Mutatás mappában</button>
         <button class="sm" id="pauseBtn" onclick="postAction('/api/toggle-pause')">Szüneteltetés</button>
       </div>
     </section>
@@ -917,6 +918,7 @@
       <input type="text" id="modalInput" class="modal-input hidden" />
       <div class="modal-err" id="modalErr"></div>
       <div class="modal-actions">
+        <button class="hidden" id="modalSecondaryBtn" onclick="submitSecondaryModal()"></button>
         <button onclick="closeModal()">Mégse</button>
         <button class="primary" id="modalConfirmBtn" onclick="submitModal()">Rendben</button>
       </div>
@@ -934,6 +936,7 @@
     let fileFilter = 'all';
     let activeTab = window.location.hash === '#about' ? 'about' : 'overview';
     let modalHandler = null;
+    let modalSecondaryHandler = null;
 
     const LOGO_SVG = `{{FAVICON_SVG}}`;
     document.getElementById('logo').innerHTML = LOGO_SVG;
@@ -1002,12 +1005,30 @@
     switchTab(activeTab);
 
     // Accessible Modal Helpers
-    function openModal({ title, desc, withInput = false, defaultValue = '', confirmLabel = 'Rendben', onConfirm }) {
+    function openModal({ title, desc, withInput = false, defaultValue = '', placeholder = '', confirmLabel = 'Rendben', secondaryLabel = null, onSecondary = null, onConfirm }) {
       document.getElementById('modalTitle').textContent = title;
       document.getElementById('modalDesc').textContent = desc;
       document.getElementById('modalErr').textContent = '';
       document.getElementById('modalConfirmBtn').textContent = confirmLabel;
+      const secBtn = document.getElementById('modalSecondaryBtn');
+      if (secondaryLabel && onSecondary) {
+        secBtn.textContent = secondaryLabel;
+        secBtn.classList.remove('hidden');
+        modalSecondaryHandler = async () => {
+          const err = await onSecondary();
+          if (err) {
+            document.getElementById('modalErr').textContent = err;
+            return;
+          }
+          closeModal();
+        };
+      } else {
+        secBtn.classList.add('hidden');
+        secBtn.textContent = '';
+        modalSecondaryHandler = null;
+      }
       const inp = document.getElementById('modalInput');
+      inp.placeholder = placeholder || '';
       if (withInput) {
         inp.classList.remove('hidden');
         inp.value = defaultValue;
@@ -1030,11 +1051,18 @@
 
     function closeModal() {
       document.getElementById('modalBackdrop').classList.remove('open');
+      document.getElementById('modalInput').placeholder = '';
+      document.getElementById('modalSecondaryBtn').classList.add('hidden');
       modalHandler = null;
+      modalSecondaryHandler = null;
     }
 
     function submitModal() {
       if (modalHandler) modalHandler();
+    }
+
+    function submitSecondaryModal() {
+      if (modalSecondaryHandler) modalSecondaryHandler();
     }
 
     document.addEventListener('keydown', e => {
@@ -1096,6 +1124,46 @@
       } catch (_) {
         showToast('Nem sikerült a másolás.', 'err');
       }
+    }
+
+    async function saveSyncKeyPayload(payload) {
+      try {
+        const res = await fetch('/api/key/set?token=' + encodeURIComponent(TOKEN), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-FilePass-Token': TOKEN },
+          body: JSON.stringify(payload)
+        });
+        const json = await res.json().catch(() => ({}));
+        if (!res.ok || !json.ok) {
+          return json.error || res.statusText || 'Nem sikerült elmenteni a kulcsot.';
+        }
+        if (json.restarting) {
+          showToast('Szinkron kulcs mentve! A FilePass újraindul és csatlakozik…', 'ok');
+        } else {
+          showToast('A megadott szinkron kulcs már aktív.', 'info');
+        }
+        return null;
+      } catch (_) {
+        return 'Nem sikerült elérni a FilePass háttérfolyamatot.';
+      }
+    }
+
+    function openSetKeyModal() {
+      openModal({
+        title: 'Szinkron kulcs beállítása / cseréje',
+        desc: 'Illeszd be egy másik gép FilePass kulcsát (FP-XXXX-...) a csatlakozáshoz, vagy generálj új kulcsot. Mentés után a FilePass automatikusan újraindul.',
+        withInput: true,
+        defaultValue: '',
+        placeholder: 'FP-XXXX-XXXX-XXXX-XXXX-XXXX',
+        confirmLabel: 'Mentés és csatlakozás',
+        secondaryLabel: 'Új kulcs generálása',
+        onSecondary: async () => saveSyncKeyPayload({ generate: true }),
+        onConfirm: async (raw) => {
+          const trimmed = raw.trim();
+          if (!trimmed) return 'Add meg a másik gép FP-... kulcsát, vagy válaszd az „Új kulcs generálása” gombot!';
+          return saveSyncKeyPayload({ key: trimmed });
+        }
+      });
     }
 
     async function createFolder() {
@@ -1392,6 +1460,20 @@
       document.getElementById('metaTarget').textContent = meta.target;
       document.getElementById('metaRepo').textContent = `${upd.repo} · ${meta.website}`;
 
+      const revealBtn = document.getElementById('revealFolderBtn');
+      if (revealBtn && meta.target) {
+        if (meta.target.includes('apple-darwin')) {
+          revealBtn.textContent = 'Mutatás Finderben (⌃⌘T)';
+          revealBtn.title = 'Finder Kedvencekhez adás: Mutatás, majd ⌃⌘T';
+        } else if (meta.target.includes('windows')) {
+          revealBtn.textContent = 'Mutatás Intézőben';
+          revealBtn.title = 'Mappa kijelölése a Windows Intézőben';
+        } else {
+          revealBtn.textContent = 'Mutatás Fájlkezelőben';
+          revealBtn.title = 'Mappa megjelenítése a fájlkezelőben';
+        }
+      }
+
       const banner = document.getElementById('updateBanner');
       const dot = document.getElementById('aboutUpdateDot');
       if (upd.update_available && upd.latest_version) {
@@ -1526,7 +1608,7 @@
         const peersEl = document.getElementById('peersList');
         if (!data.peers.length) {
           peersEl.className = 'empty';
-          peersEl.innerHTML = 'Még nem csatlakozott más gép. Telepítsd a másik gépre és add meg a fenti kulcsot!';
+          peersEl.innerHTML = 'Még nem csatlakozott más gép. Másold át a fenti kulcsot a másik gépre, vagy kattints a „Kulcs beállítása” gombra egy meglévő kulcs megadásához!';
         } else {
           peersEl.className = 'peers-grid';
           peersEl.innerHTML = data.peers.map((p, idx) => `

@@ -7,7 +7,8 @@ use iroh::SecretKey;
 use rand::RngCore;
 
 use crate::auth::{
-    AuthMode, derive_host_endpoint_id, derive_host_secret_key, format_key, normalize_key,
+    AuthMode, derive_host_endpoint_id, derive_host_secret_key, format_key, generate_sync_key,
+    normalize_key,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -212,8 +213,12 @@ impl Config {
 
     pub fn save_env(&self) -> Result<PathBuf> {
         let dir = config_dir()?;
-        fs::create_dir_all(&dir)?;
-        let env_path = env_file_path()?;
+        self.save_env_to(&dir)
+    }
+
+    pub fn save_env_to(&self, dir: &Path) -> Result<PathBuf> {
+        fs::create_dir_all(dir)?;
+        let env_path = dir.join(".env");
 
         let content = format!(
             "# FilePass konfiguráció (P2P titkosított fájlszinkron)\n\
@@ -327,5 +332,130 @@ impl PeerStore {
         fs::write(&tmp, serde_json::to_string_pretty(&self.peers)?)?;
         fs::rename(&tmp, path)?;
         Ok(())
+    }
+}
+
+/// Applies a new sync key (or generates a fresh one when `raw_key` is `None` or blank),
+/// persists `.env` into `dir`, and removes stale peer discovery caches when the key changed.
+pub fn apply_new_sync_key_in_dir(
+    cfg: &Config,
+    raw_key: Option<&str>,
+    dir: &Path,
+) -> Result<(Config, bool)> {
+    let mut next = cfg.clone();
+    let trimmed = raw_key.map(str::trim).filter(|s| !s.is_empty());
+
+    if let Some(raw) = trimmed {
+        let norm = normalize_key(raw)?;
+        next.key = format_key(&norm);
+        next.normalized_key = norm;
+        next.role = Role::Peer;
+    } else {
+        let fresh = generate_sync_key();
+        let norm = normalize_key(&fresh)?;
+        next.key = format_key(&norm);
+        next.normalized_key = norm;
+        next.role = Role::Host;
+    }
+
+    if next.normalized_key == cfg.normalized_key {
+        return Ok((next, false));
+    }
+
+    if matches!(next.auth_mode, AuthMode::PreSharedKey { .. }) {
+        next.auth_mode = AuthMode::PreSharedKey {
+            key: next.key.clone(),
+        };
+    }
+
+    next.save_env_to(dir)?;
+
+    for stale in ["peers.json", "peer_snapshots.json"] {
+        if let Err(e) = fs::remove_file(dir.join(stale))
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(e).with_context(|| format!("Failed to remove stale {stale}"));
+        }
+    }
+
+    Ok((next, true))
+}
+
+/// Applies a new sync key in the active configuration directory.
+pub fn apply_new_sync_key(cfg: &Config, raw_key: Option<&str>) -> Result<(Config, bool)> {
+    let dir = config_dir()?;
+    apply_new_sync_key_in_dir(cfg, raw_key, &dir)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_cfg(dir: &Path, key: &str) -> Config {
+        let norm = normalize_key(key).unwrap();
+        let formatted = format_key(&norm);
+        Config {
+            key: formatted.clone(),
+            normalized_key: norm,
+            role: Role::Host,
+            sync_dir: dir.join("sync"),
+            device_name: "test-device".to_string(),
+            sync_interval_secs: 15,
+            auth_mode: AuthMode::PreSharedKey { key: formatted },
+            update_repo: DEFAULT_UPDATE_REPO.to_string(),
+        }
+    }
+
+    #[test]
+    fn apply_new_sync_key_writes_env_and_cleans_stale_peers() {
+        let dir = std::env::temp_dir().join(format!(
+            "filepass_cfg_key_test_{}",
+            crate::state::now_unix_ms()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let cfg = test_cfg(&dir, "FP-AAAA-BBBB-CCCC-DDDD-2222");
+        cfg.save_env_to(&dir).unwrap();
+        fs::write(dir.join("peers.json"), "[\"old_peer\"]").unwrap();
+        fs::write(dir.join("peer_snapshots.json"), "{}").unwrap();
+
+        let (next, changed) =
+            apply_new_sync_key_in_dir(&cfg, Some("fp-eeee-ffff-gggg-hhhh-3333"), &dir).unwrap();
+        assert!(changed);
+        assert_eq!(next.key, "FP-EEEE-FFFF-GGGG-HHHH-3333");
+        assert_eq!(next.role, Role::Peer);
+        assert!(!dir.join("peers.json").exists());
+        assert!(!dir.join("peer_snapshots.json").exists());
+
+        let env_text = fs::read_to_string(dir.join(".env")).unwrap();
+        assert!(env_text.contains("FILEPASS_KEY=FP-EEEE-FFFF-GGGG-HHHH-3333"));
+        assert!(env_text.contains("FILEPASS_ROLE=peer"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apply_new_sync_key_noop_when_same_key_and_rejects_invalid() {
+        let dir = std::env::temp_dir().join(format!(
+            "filepass_cfg_noop_test_{}",
+            crate::state::now_unix_ms()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let cfg = test_cfg(&dir, "FP-AAAA-BBBB-CCCC-DDDD-2222");
+        cfg.save_env_to(&dir).unwrap();
+        fs::write(dir.join("peers.json"), "[\"keep_peer\"]").unwrap();
+
+        let (_, changed) =
+            apply_new_sync_key_in_dir(&cfg, Some("fp aaaa bbbb cccc dddd 2222"), &dir).unwrap();
+        assert!(!changed);
+        assert!(dir.join("peers.json").exists());
+
+        assert!(apply_new_sync_key_in_dir(&cfg, Some("INVALID-KEY"), &dir).is_err());
+
+        let (generated, gen_changed) = apply_new_sync_key_in_dir(&cfg, None, &dir).unwrap();
+        assert!(gen_changed);
+        assert_eq!(generated.role, Role::Host);
+        assert!(generated.key.starts_with("FP-"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

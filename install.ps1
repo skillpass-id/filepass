@@ -32,11 +32,7 @@ try {
     }
 
     if (-not (Test-Path $EnvPath)) {
-        if ([Environment]::UserInteractive -and -not [Console]::IsInputRedirected) {
-            & $BinPath init
-        } else {
-            & $BinPath init --auto
-        }
+        & $BinPath init --auto
     } else {
         Write-Host ">>> Meglevo konfiguracio megtartva: $EnvPath"
     }
@@ -57,6 +53,10 @@ try {
     }
     Write-Host " Szinkron mappa  : $env:USERPROFILE\FilePass"
     Write-Host " Konfiguracio    : $EnvPath"
+    Write-Host ""
+    Write-Host " Masik gephez csatlakozas:"
+    Write-Host "   Nyisd meg a webes feluletet (`filepass ui` vagy a talca ikon),"
+    Write-Host "   es kattints a 'Kulcs beallitasa' gombra!"
     Write-Host ""
     Write-Host " Tovabbi Windows gepre telepites:"
     Write-Host "   irm https://raw.githubusercontent.com/$Repo/main/install.ps1 | iex"
