@@ -42,6 +42,15 @@ fn windows_vbs_path() -> Result<PathBuf> {
         .join("launch-filepass.vbs"))
 }
 
+#[cfg(target_os = "windows")]
+pub fn stop_other_filepass_processes() {
+    let pid_filter = format!("PID ne {}", std::process::id());
+    let _ = Command::new("taskkill")
+        .args(["/F", "/FI", "IMAGENAME eq filepass.exe", "/FI", &pid_filter])
+        .output();
+    std::thread::sleep(std::time::Duration::from_millis(450));
+}
+
 pub fn install_autostart() -> Result<()> {
     let exe = current_binary_path()?;
 
@@ -144,6 +153,7 @@ pub fn install_autostart() -> Result<()> {
             anyhow::bail!("reg add failed for FilePass autostart");
         }
 
+        stop_other_filepass_processes();
         let _ = Command::new("wscript.exe").arg(&vbs_path).spawn();
         println!("Windows automatikus indítás beállítva és elindítva: {}", vbs_path.display());
         Ok(())
@@ -225,6 +235,7 @@ pub fn uninstall_autostart() -> Result<()> {
         {
             let _ = fs::remove_file(vbs);
         }
+        stop_other_filepass_processes();
         println!("Windows automatikus indítás eltávolítva.");
         Ok(())
     }
@@ -297,9 +308,7 @@ pub fn restart_if_installed() -> Result<bool> {
         if !vbs.exists() {
             return Ok(false);
         }
-        let _ = Command::new("taskkill")
-            .args(["/IM", "filepass.exe", "/F"])
-            .output();
+        stop_other_filepass_processes();
         let _ = Command::new("wscript.exe").arg(&vbs).spawn();
         Ok(true)
     }

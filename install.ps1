@@ -18,6 +18,14 @@ try {
 
     New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
     Expand-Archive -Path $ZipPath -DestinationPath $TmpDir -Force
+
+    # Stop any running filepass.exe so overwriting the binary succeeds cleanly
+    Get-Process -Name "filepass" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    for ($i = 0; $i -lt 15; $i++) {
+        if (-not (Get-Process -Name "filepass" -ErrorAction SilentlyContinue)) { break }
+        Start-Sleep -Milliseconds 200
+    }
+
     Copy-Item -Path (Join-Path $TmpDir "filepass.exe") -Destination $BinPath -Force
 
     # Add BinDir to User PATH if missing
@@ -57,6 +65,8 @@ try {
     Write-Host " Masik gephez csatlakozas:"
     Write-Host "   Nyisd meg a webes feluletet (`filepass ui` vagy a talca ikon),"
     Write-Host "   es kattints a 'Kulcs beallitasa' gombra!"
+    Write-Host " Eltavolitas:"
+    Write-Host "   irm https://raw.githubusercontent.com/$Repo/main/uninstall.ps1 | iex"
     Write-Host ""
     Write-Host " Tovabbi Windows gepre telepites:"
     Write-Host "   irm https://raw.githubusercontent.com/$Repo/main/install.ps1 | iex"

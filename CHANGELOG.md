@@ -1,5 +1,10 @@
 # FilePass Változásnapló (Changelog)
 
+## v0.5.4
+- **Windows frissítés (`filepass update`) és újratelepítés javítása:** Megszüntetve az a hiba, hogy a Windowsos frissítő újraindításkor `taskkill`-lel önmagát is leállította (most csak a többi `filepass.exe` folyamatot állítja le `PID ne` szűrővel), a futó bináris cseréje egyedi `.old.<timestamp>` tartalékkal működik, és az `install.ps1` telepítés/újratelepítés előtt tisztán leállítja a háttérfolyamatot.
+- **Teljes eltávolítás (`filepass uninstall`, `uninstall.ps1`, `uninstall.sh`):** Egyparancsos program-eltávolítás a szinkronizált fájlok (`~/FilePass`) biztonságos megőrzésével (opcionális `--purge` / `-Purge` kapcsolóval a konfigurációhoz is).
+- **Hibabejelentés és diagnosztika (`support@skillpass.id`):** Új **„Hibabejelentés”** gomb a felületen kitakart (kulcs- és tokenmentes) diagnosztikával, 1 kattintásos e-mail küldéssel (`support@skillpass.id`) és GitHub/SkillPass.ID hibajegy-nyitással, valamint egyértelműsített helyi daemon hibaüzenettel.
+
 ## v0.5.3
 - **Szinkron kulcs beállítása / cseréje a webes felületről:** A felső sávban új **„Kulcs beállítása”** gomb és párbeszédablak (`POST /api/key/set`) érhető el, amellyel telepítés után bármikor beilleszthető egy másik gép `FP-...` kulcsa vagy generálható új kulcs — mentéskor automatikusan törlődnek a régi társ-gyorsítótárak és újraindul a háttérfolyamat.
 - **Kérdésmentes (Zero-Prompt) telepítés:** Sem Windows (`install.ps1`), sem macOS/Linux (`install.sh`) nem kér kulcsot a terminálban; a telepítés azonnal lefut és elindítja a programot, a másik géphez való csatlakozás pedig kényelmesen a webes UI-ból vagy a tálca menüből történik.

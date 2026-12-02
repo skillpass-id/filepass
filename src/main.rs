@@ -80,6 +80,12 @@ enum Commands {
     InstallAutostart,
     /// Automatikus indulás eltávolítása
     UninstallAutostart,
+    /// A FilePass program teljes eltávolítása (a szinkron mappát megtartja)
+    Uninstall {
+        /// A konfigurációs fájlokat (.env, kulcs) is törli a ~/.config/filepass mappából
+        #[arg(long)]
+        purge: bool,
+    },
 }
 
 fn ensure_or_auto_init() -> Result<(Config, bool)> {
@@ -282,6 +288,40 @@ fn run_update_cli(version: Option<String>) -> Result<()> {
     Ok(())
 }
 
+fn run_uninstall_cli(purge: bool) -> Result<()> {
+    let _ = autostart::uninstall_autostart();
+
+    if purge
+        && let Ok(cfg_dir) = config::config_dir()
+        && cfg_dir.exists()
+    {
+        std::fs::remove_dir_all(&cfg_dir)?;
+        println!("Konfiguráció törölve: {}", cfg_dir.display());
+    }
+
+    if let Ok(exe) = std::env::current_exe() {
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = std::fs::remove_file(&exe);
+            println!("Bináris eltávolítva: {}", exe.display());
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let cmd_str = format!(
+                "ping 127.0.0.1 -n 3 > nul & del /F /Q \"{}\"",
+                exe.display()
+            );
+            let _ = std::process::Command::new("cmd")
+                .args(["/C", &cmd_str])
+                .spawn();
+            println!("A filepass.exe eltávolítása ütemezve: {}", exe.display());
+        }
+    }
+
+    println!("A FilePass eltávolítva. A szinkronizált fájljaid (~/FilePass) sértetlenül megmaradtak.");
+    Ok(())
+}
+
 fn restart_into_current_exe() -> Result<()> {
     let exe = std::env::current_exe()?;
     let args: Vec<_> = std::env::args_os().skip(1).collect();
@@ -378,7 +418,13 @@ fn run_default_mode(cfg: Config) -> Result<()> {
                     Err(_) => String::new(),
                 };
                 let _ = ui_url_tx.send(ui_url);
+                config::append_log_line(&format!(
+                    "FilePass v{} elindult (eszköz: {})",
+                    updater::CURRENT_VERSION,
+                    engine_cfg.device_name
+                ));
                 if let Err(e) = run_engine(engine_cfg, cmd_rx, status_tx, Some(engine_dash)).await {
+                    config::append_log_line(&format!("[engine] Stopped with error: {e:#}"));
                     eprintln!("[engine] Stopped with error: {e:#}");
                 }
                 if let Ok(p) = dashboard_url_file_path() {
@@ -432,5 +478,6 @@ fn main() -> Result<()> {
         Some(Commands::Versions) => run_versions_cli(),
         Some(Commands::InstallAutostart) => autostart::install_autostart(),
         Some(Commands::UninstallAutostart) => autostart::uninstall_autostart(),
+        Some(Commands::Uninstall { purge }) => run_uninstall_cli(purge),
     }
 }

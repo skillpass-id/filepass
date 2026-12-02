@@ -12,8 +12,8 @@ use tokio::net::{TcpListener, TcpStream};
 use walkdir::WalkDir;
 
 use crate::config::{
-    apply_new_sync_key, dashboard_url_file_path, env_file_path, permissions_file_path,
-    state_file_path, ui_token_file_path,
+    apply_new_sync_key, dashboard_url_file_path, env_file_path, log_file_path,
+    permissions_file_path, state_file_path, ui_token_file_path,
 };
 use crate::engine::{DashboardHandle, EngineCommand, EngineStatus};
 use crate::permissions::{FolderPermissions, FolderVisibility, normalize_folder_key};
@@ -335,6 +335,11 @@ async fn handle_http(
         ("GET", "/api/dashboard") => {
             let dto = build_dashboard_dto(&dash).await;
             let json = serde_json::to_vec(&dto)?;
+            write_resp(&mut stream, "200 OK", "application/json; charset=utf-8", &json).await?;
+        }
+        ("GET", "/api/diagnostics") => {
+            let diag = build_diagnostics_dto(&dash).await;
+            let json = serde_json::to_vec(&diag)?;
             write_resp(&mut stream, "200 OK", "application/json; charset=utf-8", &json).await?;
         }
         ("POST", "/api/sync-now") => {
@@ -703,6 +708,68 @@ async fn build_dashboard_dto(dash: &DashboardHandle) -> DashboardDto {
     }
 }
 
+pub fn redact_sensitive_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if raw[i..].starts_with("FP-") {
+            let rest = &raw[i + 3..];
+            let len = rest
+                .bytes()
+                .take_while(|b| b.is_ascii_alphanumeric() || *b == b'-')
+                .count();
+            if len >= 8 {
+                out.push_str("FP-****");
+                i += 3 + len;
+                continue;
+            }
+        }
+        if raw[i..].starts_with("token=") {
+            out.push_str("token=****");
+            i += 6;
+            while i < bytes.len() && bytes[i].is_ascii_alphanumeric() {
+                i += 1;
+            }
+            continue;
+        }
+        let ch = raw[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+async fn build_diagnostics_dto(dash: &DashboardHandle) -> serde_json::Value {
+    let status = dash.status.borrow().clone();
+    let upd = dash.updater.read().await.clone();
+    let recent_logs = log_file_path()
+        .ok()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .map(|txt| {
+            let lines: Vec<&str> = txt.lines().collect();
+            let start = lines.len().saturating_sub(60);
+            redact_sensitive_text(&lines[start..].join("\n"))
+        })
+        .unwrap_or_else(|| "Nincs naplófájl.".to_string());
+
+    serde_json::json!({
+        "version": format!("v{CURRENT_VERSION}"),
+        "target": current_target_triple(),
+        "os": std::env::consts::OS,
+        "arch": std::env::consts::ARCH,
+        "device_name": dash.cfg.device_name,
+        "sync_dir": dash.cfg.sync_dir.display().to_string(),
+        "config_path": env_file_path().map(|p| p.display().to_string()).unwrap_or_default(),
+        "log_path": log_file_path().map(|p| p.display().to_string()).unwrap_or_default(),
+        "state_label": status.state_label,
+        "connected_peers": status.connected_peers,
+        "known_peers": status.known_peers,
+        "last_update_error": upd.last_error,
+        "recent_logs": recent_logs,
+    })
+}
+
 async fn write_resp(
     stream: &mut TcpStream,
     status: &str,
@@ -852,5 +919,15 @@ mod tests {
         assert!(rename_folder_sync(&dir, &mut perms, "new_box", "existing").is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn diagnostics_redacts_sync_keys_and_ui_tokens() {
+        let raw = "Key=FP-ABCD-EFGH-JKLM-NPQR-2345 url=http://127.0.0.1:47831/?token=0123456789abcdef0123456789abcdef ok";
+        let clean = redact_sensitive_text(raw);
+        assert!(!clean.contains("ABCD"));
+        assert!(!clean.contains("0123456789abcdef"));
+        assert!(clean.contains("FP-****"));
+        assert!(clean.contains("token=****"));
     }
 }

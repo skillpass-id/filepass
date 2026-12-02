@@ -243,10 +243,20 @@ pub fn verify_checksum(archive_bytes: &[u8], archive_name: &str, checksums_text:
 }
 
 pub fn cleanup_old_binary() {
-    if let Ok(exe) = std::env::current_exe() {
-        let old = PathBuf::from(format!("{}.old", exe.display()));
-        if old.exists() {
-            let _ = fs::remove_file(old);
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+        && let Ok(entries) = fs::read_dir(dir)
+    {
+        let prefix = exe
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|n| format!("{n}.old"))
+            .unwrap_or_else(|| "filepass.old".to_string());
+        for entry in entries.filter_map(Result::ok) {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.starts_with(&prefix) {
+                let _ = fs::remove_file(entry.path());
+            }
         }
     }
 }
@@ -406,14 +416,17 @@ fn replace_executable(new_bin: &Path, current_exe: &Path) -> Result<()> {
 
     #[cfg(target_os = "windows")]
     {
-        let old = PathBuf::from(format!("{}.old", current_exe.display()));
-        if old.exists() {
-            let _ = fs::remove_file(&old);
+        let mut backup = PathBuf::from(format!("{}.old", current_exe.display()));
+        if backup.exists() && fs::remove_file(&backup).is_err() {
+            backup = PathBuf::from(format!("{}.old.{}", current_exe.display(), now_unix_ms()));
         }
-        fs::rename(current_exe, &old)
-            .with_context(|| format!("Failed to move running exe to {}", old.display()))?;
+        if fs::rename(current_exe, &backup).is_err() {
+            backup = PathBuf::from(format!("{}.old.{}", current_exe.display(), now_unix_ms()));
+            fs::rename(current_exe, &backup)
+                .with_context(|| format!("Failed to move running exe to {}", backup.display()))?;
+        }
         if let Err(e) = fs::copy(new_bin, current_exe) {
-            let _ = fs::rename(&old, current_exe);
+            let _ = fs::rename(&backup, current_exe);
             return Err(e).context("Failed to copy new filepass.exe into place");
         }
         Ok(())

@@ -707,6 +707,9 @@
       </nav>
 
       <div class="top-actions">
+        <button class="ghost" onclick="openSupportModal()" title="Hibabejelentés és diagnosztika">
+          Hibabejelentés
+        </button>
         <button class="ghost" id="themeBtn" onclick="cycleTheme()" title="Téma váltása">
           <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
           <span id="themeLabel">Világos</span>
@@ -722,8 +725,8 @@
   <main class="container">
     <div id="reconnectBanner" class="banner warn" role="status">
       <div>
-        <strong>Kapcsolat megszakadt a FilePass háttérfolyamattal</strong>
-        <span class="sub"> — automatikus újracsatlakozás folyamatban…</span>
+        <strong>Kapcsolat megszakadt a gépeden futó FilePass háttérfolyamattal</strong>
+        <span class="sub"> (nincs központi szerver, ez a böngésző és a saját géped helyi szolgáltatása közötti kapcsolat) — automatikus újracsatlakozás…</span>
       </div>
     </div>
 
@@ -878,7 +881,10 @@
     <section class="card hidden" id="about" data-tab-section="about">
       <div class="card-header">
         <h2 class="card-title">Névjegy és verziókezelés</h2>
-        <button id="checkUpdatesBtn" onclick="checkUpdates()">Frissítések keresése</button>
+        <div class="controls-row">
+          <button onclick="openSupportModal()">Hibabejelentés (support@skillpass.id)</button>
+          <button id="checkUpdatesBtn" onclick="checkUpdates()">Frissítések keresése</button>
+        </div>
       </div>
 
       <div class="meta-grid">
@@ -921,6 +927,21 @@
         <button class="hidden" id="modalSecondaryBtn" onclick="submitSecondaryModal()"></button>
         <button onclick="closeModal()">Mégse</button>
         <button class="primary" id="modalConfirmBtn" onclick="submitModal()">Rendben</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Support & Diagnostics Modal -->
+  <div id="supportBackdrop" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="supportTitle" onclick="if(event.target===this)closeSupportModal()">
+    <div class="modal-box" style="max-width: 620px;">
+      <h3 class="modal-title" id="supportTitle">Hibabejelentés és diagnosztika</h3>
+      <p class="modal-desc">A szinkron kulcsok és munkamenet-tokenek automatikusan ki vannak takarva az alábbi jelentésből.</p>
+      <textarea id="supportReportText" readonly style="width: 100%; min-height: 190px; font-family: ui-monospace, monospace; font-size: 11.5px; background: var(--subtle); color: var(--text); border: 1px solid var(--border); border-radius: 10px; padding: 10px; margin-bottom: 12px;"></textarea>
+      <div class="modal-actions" style="flex-wrap: wrap;">
+        <button onclick="closeSupportModal()">Bezárás</button>
+        <button onclick="copySupportReport()">Diagnosztika másolása</button>
+        <a id="supportIssueLink" class="btn" href="https://github.com/skillpass-id/filepass/issues/new" target="_blank" rel="noopener">Hibajegy nyitása (GitHub / SkillPass.ID)</a>
+        <a id="supportMailLink" class="btn primary" href="mailto:support@skillpass.id">Küldés: support@skillpass.id</a>
       </div>
     </div>
   </div>
@@ -1063,6 +1084,55 @@
 
     function submitSecondaryModal() {
       if (modalSecondaryHandler) modalSecondaryHandler();
+    }
+
+    async function openSupportModal() {
+      document.getElementById('supportBackdrop').classList.add('open');
+      const box = document.getElementById('supportReportText');
+      box.value = 'Diagnosztika betöltése…';
+      let text = '';
+      try {
+        const res = await fetch('/api/diagnostics?token=' + encodeURIComponent(TOKEN), {
+          headers: { 'X-FilePass-Token': TOKEN }
+        });
+        if (res.ok) {
+          const d = await res.json();
+          text = [
+            `FilePass diagnosztika (${d.version} · ${d.target})`,
+            `OS/Arch: ${d.os}/${d.arch}`,
+            `Eszköz: ${d.device_name}`,
+            `Állapot: ${d.state_label} (online: ${d.connected_peers}/${d.known_peers})`,
+            `Konfig: ${d.config_path}`,
+            `Napló: ${d.log_path}`,
+            d.last_update_error ? `Frissítési hiba: ${d.last_update_error}` : null,
+            '',
+            '--- Napló (utolsó sorok) ---',
+            d.recent_logs || 'Nincs napló.'
+          ].filter(Boolean).join('\n');
+        }
+      } catch (_) {}
+      if (!text) {
+        const meta = latestData && latestData.app_meta ? latestData.app_meta : {};
+        text = `FilePass diagnosztika (${meta.version || '-'} · ${meta.target || navigator.platform})\nMegjegyzés: A helyi háttérfolyamat jelenleg nem válaszolt a /api/diagnostics végponton.`;
+      }
+      box.value = text;
+      const subj = encodeURIComponent(`FilePass hibajelentés (${latestData?.app_meta?.version || ''})`);
+      const body = encodeURIComponent(`Kérlek írd le röviden mi történt:\n\n\n---\n${text.slice(0, 1500)}`);
+      document.getElementById('supportMailLink').href = `mailto:support@skillpass.id?subject=${subj}&body=${body}`;
+      document.getElementById('supportIssueLink').href = `https://github.com/skillpass-id/filepass/issues/new?title=${subj}&body=${body}`;
+    }
+
+    function closeSupportModal() {
+      document.getElementById('supportBackdrop').classList.remove('open');
+    }
+
+    async function copySupportReport() {
+      try {
+        await navigator.clipboard.writeText(document.getElementById('supportReportText').value);
+        showToast('Diagnosztika vágólapra másolva!', 'ok');
+      } catch (_) {
+        showToast('Nem sikerült a másolás.', 'err');
+      }
     }
 
     document.addEventListener('keydown', e => {

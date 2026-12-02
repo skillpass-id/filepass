@@ -114,6 +114,35 @@ pub fn device_key_path() -> Result<PathBuf> {
     Ok(config_dir()?.join("device.key"))
 }
 
+pub fn log_file_path() -> Result<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(home) = std::env::var("HOME") {
+            return Ok(PathBuf::from(home).join("Library").join("Logs").join("filepass.log"));
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(base) = std::env::var("LOCALAPPDATA").or_else(|_| std::env::var("USERPROFILE")) {
+            return Ok(PathBuf::from(base).join("FilePass").join("filepass.log"));
+        }
+    }
+    Ok(config_dir()?.join("filepass.log"))
+}
+
+pub fn append_log_line(msg: &str) {
+    use std::io::Write;
+    if let Ok(path) = log_file_path() {
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(&path) {
+            let ts = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
+            let _ = writeln!(f, "[{ts}] {msg}");
+        }
+    }
+}
+
 fn expand_tilde(raw: &str) -> PathBuf {
     if raw == "~"
         && let Ok(home) = std::env::var("HOME")
