@@ -1,5 +1,10 @@
 # FilePass Változásnapló (Changelog)
 
+## v0.5.6
+- **Windows alvás/ébredés utáni UI-kapcsolat javítása ([ui.rs](src/ui.rs), [engine.rs](src/engine.rs)):** A helyi webes UI szerver `accept()` hurok már nem áll le egyszeri hálózati/ébredési hibától, az olvasási lépések és a frissítés-ellenőrzés (`http_api_client`, `AbortController`) pontos időtúllépést kaptak, a falióra-alapú alvás-észlelés pedig felébredéskor automatikusan újracsatlakoztatja az `iroh` P2P végpontot és lefuttatja a frissítés-ellenőrzést.
+- **PowerShell CLI kimenet javítása ([main.rs](src/main.rs), [install.ps1](install.ps1)):** Eltávolítva a `windows_subsystem = "windows"` attribútum, így `filepass --version`, `filepass update`, `filepass key` és társai rendesen kiírnak és megvárják a terminálban (a háttérbeli újraindítás pedig `CREATE_NO_WINDOW`-val ablakvillanás nélkül fut). Javítva az `install.ps1` `filepass ui` feliratának PowerShell backtick-elérése is.
+- **Egymagosított macOS CI kiadási munkafolyamat:** Mindkét Apple architektúra (`aarch64` és `x86_64`) egyetlen `macos-latest` futón készül, így a GitHub kiadások sorbanállás nélkül publikálódnak.
+
 ## v0.5.5
 - **Nem blokkoló, élő fázisjelzős frissítés (`#updateProgressBanner`):** A webes felületen a *„Frissítés indítása”* / *„Visszaállás”* gomb azonnal elindul, bezárja a megerősítő ablakot, letiltja a dupla kattintást, és élő folyamatjelző sávval mutatja minden lépést (*Kiadás lekérése → Letöltés MB / % → SHA-256 ellenőrzés → Kicsomagolás és csere → Újraindulás*).
 - **Egyértelmű frissítés-ellenőrzés visszajelzés:** A *„Frissítések keresése”* gomb pontos toast és szöveges visszajelzést ad (*„Nincs újabb verzió (naprakész)”* vagy *„Új verzió elérhető”*).

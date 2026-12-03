@@ -20,15 +20,18 @@ jobs:
           - os: macos-latest
             target: aarch64-apple-darwin
             ext: tar.gz
-          - os: macos-latest
-            target: x86_64-apple-darwin
-            ext: tar.gz
+            rust_targets: "aarch64-apple-darwin x86_64-apple-darwin"
+            macos_dual: true
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             ext: tar.gz
+            rust_targets: "x86_64-unknown-linux-gnu"
+            macos_dual: false
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             ext: zip
+            rust_targets: "x86_64-pc-windows-msvc"
+            macos_dual: false
 
     steps:
       - name: Checkout repository
@@ -37,7 +40,7 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: ${{ matrix.rust_targets }}
 
       - name: Build release binary
         run: cargo build --release --locked --target ${{ matrix.target }}
@@ -51,6 +54,16 @@ jobs:
           tar -czf "filepass-${{ matrix.target }}.tar.gz" -C dist filepass
           shasum -a 256 "filepass-${{ matrix.target }}.tar.gz" > "filepass-${{ matrix.target }}.tar.gz.sha256" || \
             sha256sum "filepass-${{ matrix.target }}.tar.gz" > "filepass-${{ matrix.target }}.tar.gz.sha256"
+
+      - name: Build and package x86_64-apple-darwin on same macOS runner
+        if: matrix.macos_dual == true
+        shell: bash
+        run: |
+          cargo build --release --locked --target x86_64-apple-darwin
+          mkdir -p dist-x64
+          cp "target/x86_64-apple-darwin/release/filepass" dist-x64/filepass
+          tar -czf "filepass-x86_64-apple-darwin.tar.gz" -C dist-x64 filepass
+          shasum -a 256 "filepass-x86_64-apple-darwin.tar.gz" > "filepass-x86_64-apple-darwin.tar.gz.sha256"
 
       - name: Package Windows archive
         if: matrix.ext == 'zip'
@@ -67,8 +80,8 @@ jobs:
         with:
           name: release-${{ matrix.target }}
           path: |
-            filepass-${{ matrix.target }}.${{ matrix.ext }}
-            filepass-${{ matrix.target }}.${{ matrix.ext }}.sha256
+            filepass-*.*
+            !filepass-*.d
 
   release:
     name: Publish GitHub Release

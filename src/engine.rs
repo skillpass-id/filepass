@@ -553,8 +553,12 @@ pub async fn run_engine(
         .with_context(|| format!("Failed to watch {}", cfg.sync_dir.display()))?;
 
     let mut interval = tokio::time::interval(Duration::from_secs(cfg.sync_interval_secs));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut update_interval = tokio::time::interval(Duration::from_secs(4 * 3600));
+    update_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut paused = false;
+    let mut last_wall = std::time::SystemTime::now();
+    let wake_threshold = Duration::from_secs(cfg.sync_interval_secs.saturating_mul(2).max(45));
 
     if let Some(dash) = ctx.dashboard.clone() {
         let upd_tx = dash.cmd_tx.clone();
@@ -603,6 +607,14 @@ pub async fn run_engine(
                 }
             }
             _ = interval.tick() => {
+                let now_wall = std::time::SystemTime::now();
+                let wall_elapsed = now_wall.duration_since(last_wall).unwrap_or_default();
+                last_wall = now_wall;
+                if wall_elapsed > wake_threshold {
+                    crate::config::append_log_line("Rendszer ébredés észlelve — hálózat és P2P újracsatlakozás…");
+                    let _ = tokio::time::timeout(Duration::from_secs(5), endpoint.online()).await;
+                    spawn_update_check(ctx.cfg.update_repo.clone(), ctx.dashboard.clone(), status_tx.clone());
+                }
                 if !paused {
                     run_sync_round(&endpoint, &ctx, &status_tx).await;
                 }

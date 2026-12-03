@@ -231,12 +231,20 @@ async fn start_ui_server_with_listener(
 
     let expected_token = token.clone();
     tokio::spawn(async move {
-        while let Ok((stream, _)) = listener.accept().await {
-            let dash = Arc::clone(&dashboard);
-            let tok = expected_token.clone();
-            tokio::spawn(async move {
-                let _ = handle_http(stream, dash, &tok).await;
-            });
+        loop {
+            match listener.accept().await {
+                Ok((stream, _)) => {
+                    let dash = Arc::clone(&dashboard);
+                    let tok = expected_token.clone();
+                    tokio::spawn(async move {
+                        let _ = handle_http(stream, dash, &tok).await;
+                    });
+                }
+                Err(e) => {
+                    crate::config::append_log_line(&format!("[ui] accept error (retrying): {e}"));
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            }
         }
     });
 
@@ -252,7 +260,10 @@ async fn handle_http(
     let mut total = 0usize;
     let header_end;
     loop {
-        let n = stream.read(&mut buf[total..]).await?;
+        let n = match tokio::time::timeout(Duration::from_secs(10), stream.read(&mut buf[total..])).await {
+            Ok(res) => res?,
+            Err(_) => return Ok(()),
+        };
         if n == 0 {
             return Ok(());
         }
@@ -320,7 +331,10 @@ async fn handle_http(
     let mut body = buf[header_end..total].to_vec();
     while body.len() < content_length {
         let mut extra = vec![0u8; content_length - body.len()];
-        let n = stream.read(&mut extra).await?;
+        let n = match tokio::time::timeout(Duration::from_secs(10), stream.read(&mut extra)).await {
+            Ok(res) => res?,
+            Err(_) => return Ok(()),
+        };
         if n == 0 {
             break;
         }
@@ -599,26 +613,37 @@ async fn build_dashboard_dto(dash: &DashboardHandle) -> DashboardDto {
         })
         .collect();
 
-    // Discover folders on disk + rules, and aggregate counts/sizes from local_state.
+    // Discover folders on disk + rules off the Tokio worker threads.
     let mut folder_names: BTreeSet<String> = perms.rules.keys().cloned().collect();
-    if dash.cfg.sync_dir.exists() {
-        for entry in WalkDir::new(&dash.cfg.sync_dir)
-            .max_depth(3)
-            .into_iter()
-            .filter_entry(|e| {
-                let name = e.file_name().to_string_lossy();
-                name != TRASH_DIR_NAME && name != PARTIAL_DIR_NAME && name != ".git"
-            })
-            .filter_map(Result::ok)
-        {
-            if entry.file_type().is_dir()
-                && let Ok(rel) = entry.path().strip_prefix(&dash.cfg.sync_dir)
+    let sync_root = dash.cfg.sync_dir.clone();
+    if let Ok(Ok(scanned)) = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<String>> {
+        let mut found = Vec::new();
+        if sync_root.exists() {
+            for entry in WalkDir::new(&sync_root)
+                .max_depth(3)
+                .into_iter()
+                .filter_entry(|e| {
+                    let name = e.file_name().to_string_lossy();
+                    name != TRASH_DIR_NAME && name != PARTIAL_DIR_NAME && name != ".git"
+                })
+                .filter_map(Result::ok)
             {
-                let norm = normalize_folder_key(&rel.to_string_lossy());
-                if !norm.is_empty() {
-                    folder_names.insert(norm);
+                if entry.file_type().is_dir()
+                    && let Ok(rel) = entry.path().strip_prefix(&sync_root)
+                {
+                    let norm = normalize_folder_key(&rel.to_string_lossy());
+                    if !norm.is_empty() {
+                        found.push(norm);
+                    }
                 }
             }
+        }
+        Ok(found)
+    })
+    .await
+    {
+        for norm in scanned {
+            folder_names.insert(norm);
         }
     }
 

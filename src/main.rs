@@ -1,8 +1,3 @@
-#![cfg_attr(
-    all(target_os = "windows", not(debug_assertions)),
-    windows_subsystem = "windows"
-)]
-
 mod auth;
 mod autostart;
 mod config;
@@ -333,7 +328,12 @@ fn restart_into_current_exe() -> Result<()> {
     }
     #[cfg(windows)]
     {
-        let _ = std::process::Command::new(exe).args(&args).spawn()?;
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let _ = std::process::Command::new(exe)
+            .args(&args)
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()?;
         Ok(())
     }
 }

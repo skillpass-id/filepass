@@ -137,13 +137,24 @@ fn http_client() -> Result<reqwest::Client> {
     let _ = rustls::crypto::ring::default_provider().install_default();
     reqwest::Client::builder()
         .user_agent(format!("FilePass/{CURRENT_VERSION}"))
-        .timeout(std::time::Duration::from_secs(60))
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(180))
         .build()
         .context("Failed to create HTTP client")
 }
 
+fn http_api_client() -> Result<reqwest::Client> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    reqwest::Client::builder()
+        .user_agent(format!("FilePass/{CURRENT_VERSION}"))
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(15))
+        .build()
+        .context("Failed to create GitHub API HTTP client")
+}
+
 pub async fn fetch_releases(repo: &str) -> Result<Vec<ReleaseInfo>> {
-    let client = http_client()?;
+    let client = http_api_client()?;
     let url = format!("https://api.github.com/repos/{repo}/releases?per_page=15");
     let resp = client
         .get(&url)

@@ -63,7 +63,7 @@ try {
     Write-Host " Konfiguracio    : $EnvPath"
     Write-Host ""
     Write-Host " Masik gephez csatlakozas:"
-    Write-Host "   Nyisd meg a webes feluletet (`filepass ui` vagy a talca ikon),"
+    Write-Host "   Nyisd meg a webes feluletet ('filepass ui' vagy a talca ikon),"
     Write-Host "   es kattints a 'Kulcs beallitasa' gombra!"
     Write-Host " Eltavolitas:"
     Write-Host "   irm https://raw.githubusercontent.com/$Repo/main/uninstall.ps1 | iex"

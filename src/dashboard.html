@@ -1360,11 +1360,14 @@
       btn.disabled = true;
       btn.textContent = 'Keresés…';
       if (msgEl) msgEl.textContent = 'GitHub kiadások ellenőrzése…';
+      const ac = new AbortController();
+      const timer = setTimeout(() => ac.abort(), 18000);
       try {
         const res = await fetch('/api/updates/check?token=' + encodeURIComponent(TOKEN), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', 'X-FilePass-Token': TOKEN },
-          body: '{}'
+          body: '{}',
+          signal: ac.signal
         });
         if (res.ok) {
           const upd = await res.json();
@@ -1375,11 +1378,18 @@
             showToast(`Nincs újabb verzió (naprakész: v${upd.current_version}).`, 'ok');
           }
         } else {
+          if (msgEl) msgEl.textContent = 'Nem sikerült ellenőrizni a frissítéseket.';
           showToast('Nem sikerült ellenőrizni a frissítéseket.', 'err');
         }
-      } catch (_) {
-        document.getElementById('reconnectBanner').classList.add('visible');
+      } catch (e) {
+        if (e && e.name === 'AbortError') {
+          if (msgEl) msgEl.textContent = 'Időtúllépés a GitHub ellenőrzésnél (próbáld újra).';
+          showToast('Időtúllépés a frissítések keresésénél.', 'err');
+        } else {
+          document.getElementById('reconnectBanner').classList.add('visible');
+        }
       } finally {
+        clearTimeout(timer);
         btn.disabled = false;
         btn.textContent = 'Frissítések keresése';
       }
@@ -1692,10 +1702,16 @@
       document.getElementById('tabCountTrash').textContent = (data.trash || []).length;
     }
 
+    let dashboardLoading = false;
     async function loadDashboard() {
+      if (dashboardLoading) return;
+      dashboardLoading = true;
+      const ac = new AbortController();
+      const timer = setTimeout(() => ac.abort(), 8000);
       try {
         const res = await fetch('/api/dashboard?token=' + encodeURIComponent(TOKEN), {
-          headers: { 'X-FilePass-Token': TOKEN }
+          headers: { 'X-FilePass-Token': TOKEN },
+          signal: ac.signal
         });
         if (!res.ok) return;
         const data = await res.json();
@@ -1755,6 +1771,9 @@
         }
       } catch (_) {
         document.getElementById('reconnectBanner').classList.add('visible');
+      } finally {
+        clearTimeout(timer);
+        dashboardLoading = false;
       }
     }
 

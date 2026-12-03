@@ -1,6 +1,6 @@
 [package]
 name = "filepass"
-version = "0.5.5"
+version = "0.5.6"
 edition = "2024"
 description = "Encrypted peer-to-peer file synchronization over LAN and the internet"
 license = "MIT"
